@@ -63,17 +63,28 @@ const profilesCached = (userId: string, guildId: string) =>
 const loading = new Map<string, Promise<void>>();
 /** Profiles that were requested already; some server profiles never end up in the cache, so they aren't asked for again. */
 const requested = new Set<string>();
+/**
+ * When a profile load last failed. The Copy ID menu asks again on every render, so without this a profile that
+ * can't be loaded, or a rate limit, would send a new request each time the menu redraws.
+ */
+const failedAt = new Map<string, number>();
+const RETRY_FAILED_AFTER_MS = 60_000;
 
-/** Loads the user's global and server profile, unless both are cached or were already requested. */
+const settled = (key: string) => requested.has(key) || Date.now() - (failedAt.get(key) ?? 0) < RETRY_FAILED_AFTER_MS;
+
+/** Loads the user's global and server profile, unless both are cached, were already requested or just failed. */
 function loadProfiles(userId: string, guildId: string) {
     const key = `${guildId}:${userId}`;
-    if (profilesCached(userId, guildId) || requested.has(key)) return Promise.resolve();
+    if (profilesCached(userId, guildId) || settled(key)) return Promise.resolve();
     const pending = loading.get(key);
     if (pending) return pending;
 
     const load = fetchUserProfile(userId, { guild_id: guildId }, false)
         .then(() => { requested.add(key); })
-        .catch(err => logger.debug(`Couldn't load the profile of ${userId}`, err))
+        .catch(err => {
+            failedAt.set(key, Date.now());
+            logger.debug(`Couldn't load the profile of ${userId}`, err);
+        })
         .finally(() => loading.delete(key));
     loading.set(key, load);
     return load;
@@ -111,7 +122,7 @@ export async function lookupIds(userId: string, guildId: string, kind: IdKind) {
  * remember anything, so opening a menu changes nothing. Returns null and starts loading when nothing is cached yet.
  */
 export function cachedIds(userId: string, guildId: string, kind: IdKind) {
-    if (!profilesCached(userId, guildId) && !requested.has(`${guildId}:${userId}`)) {
+    if (!profilesCached(userId, guildId) && !settled(`${guildId}:${userId}`)) {
         loadProfiles(userId, guildId);
         return null;
     }

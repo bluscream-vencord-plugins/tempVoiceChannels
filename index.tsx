@@ -212,6 +212,7 @@ type SubmitResult = "sent" | "failed" | "unsupported" | "timeout";
 
 interface PendingModal {
     channelId: string;
+    applicationId: string;
     modalId: string;
     values: ModalValues;
     resolve(result: SubmitResult): void;
@@ -369,7 +370,7 @@ function makeApi(server: TempVoiceServer, channelId: string, alive: () => boolea
                 resolveSubmit = resolve;
                 timer = setTimeout(() => resolve("timeout"), 15_000);
             });
-            const mine: PendingModal = { channelId, modalId, values, resolve: resolveSubmit };
+            const mine: PendingModal = { channelId, applicationId: panel.applicationId ?? panel.author.id, modalId, values, resolve: resolveSubmit };
             pendingModal = mine;
             try {
                 api.clickButton(panel, button);
@@ -763,7 +764,8 @@ export default definePlugin({
     // Fills a bot form the plugin asked for in the background instead of showing it.
     interceptModal(e: ModalCreate) {
         const pending = pendingModal;
-        if (!pending || e.channelId !== pending.channelId || e.customId !== pending.modalId) return false;
+        // Only the app whose panel button was clicked is answered, so another app's form with the same id is shown as usual.
+        if (!pending || e.channelId !== pending.channelId || e.customId !== pending.modalId || e.application.id !== pending.applicationId) return false;
         if (!canFill(e.components)) {
             pending.resolve("unsupported");
             return false;
