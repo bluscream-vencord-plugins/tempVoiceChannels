@@ -6,6 +6,7 @@
 
 import { ApplicationCommandInputType, ApplicationCommandOptionType, findOption, sendBotMessage } from "@api/Commands";
 import { NavContextMenuPatchCallback } from "@api/ContextMenu";
+import * as DataStore from "@api/DataStore";
 import { plugins } from "@api/PluginManager";
 import { definePluginSettings } from "@api/Settings";
 import { Button } from "@components/Button";
@@ -292,7 +293,7 @@ let request: CreateRequest | null = null;
 /** Your new channel while its preset is applied; joins there aren't treated as joining someone else. */
 let settingUp: string | null = null;
 let lastVoiceChannel: string | null = null;
-/** Channels the bot said you created, this session. Used when the server's isOwner is missing or can't tell. */
+/** Channels the bot said you created. Stored, so they're still yours after a restart. Used when the server's isOwner is missing or can't tell. */
 const ownChannels = new Set<string>();
 const ownerLookups = new Set<string>();
 /**
@@ -612,6 +613,8 @@ function onCreated(server: TempVoiceServer, creatorId: string, channelId: string
         if (myVoiceChannel() !== channelId) return;
         if (notice) {
             ownChannels.add(channelId);
+            DataStore.set(PATTERNS.ownChannelsKey, [...ownChannels].slice(-PATTERNS.maxOwnChannels))
+                .catch(err => logger.error("Couldn't save your own channels", err));
             if (preset) await server.applyPreset(api, channelId, preset);
             return;
         }
@@ -973,6 +976,12 @@ export default definePlugin({
         // Without this, being in voice when the plugin starts would look like a fresh join.
         lastVoiceChannel = myVoiceChannel();
         loadRememberedIds(() => settings.store.rememberIds);
+        DataStore.get<string[]>(PATTERNS.ownChannelsKey)
+            .then(ids => {
+                ids?.forEach(id => ownChannels.add(id));
+                enforceBans();
+            })
+            .catch(err => logger.error("Couldn't load your own channels", err));
         FluxDispatcher.addInterceptor(interceptLeave);
     },
 

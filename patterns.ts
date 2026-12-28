@@ -71,6 +71,9 @@ export const PATTERNS = {
     banGapMs: 3000,
     /** How often someone is tried while you're in a channel, so a ban that never works doesn't click forever as they rejoin. */
     maxBanAttempts: 3,
+    /** Where the channels the bot said you created are stored, and how many. */
+    ownChannelsKey: "TempVoiceChannels_ownChannels",
+    maxOwnChannels: 20,
     /** Discord's "not found" status, e.g. for a user ID that doesn't exist. */
     notFoundStatus: 404,
 
