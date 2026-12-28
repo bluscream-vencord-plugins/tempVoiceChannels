@@ -163,6 +163,14 @@ export interface TempVoiceServer {
     banUser?(api: TempVoiceApi, channelId: string, userId: string): Promise<boolean>;
 }
 
+/** A bot message whose buttons can be clicked: its panel, or a reply to an earlier click. */
+export type ClickTarget = Pick<Message, "id" | "channel_id"> & {
+    flags?: number;
+    author?: { id: string; };
+    applicationId?: string | null;
+    components?: unknown[];
+};
+
 /**
  * Helpers for one flow in one channel. Pauses and waits stop the flow quietly once you leave
  * that channel or the server plugin is turned off; single clicks and requests don't wait, so they don't check.
@@ -174,7 +182,7 @@ export interface TempVoiceApi {
     openChat(): void;
     scrollToBottom(): void;
     waitForPanel(): Promise<Message | null>;
-    clickButton<T>(panel: Message, customId: string, parse?: (components: Component[] | undefined) => T | null): Promise<T | null>;
+    clickButton<T>(panel: ClickTarget, customId: string, parse?: (components: Component[] | undefined, reply: ClickTarget) => T | null): Promise<T | null>;
     /** Resolves true once the bot applied the form, false after telling you it didn't. */
     submitModal(panel: Message, button: string, modalId: string, values: ModalValues, applied: () => boolean, what: string): Promise<boolean>;
     /**
@@ -203,6 +211,7 @@ const openSettings = (server: TempVoiceServer) => openPluginModal(plugins[server
 
 interface RawMessage {
     id: string;
+    channel_id: string;
     /** On a bot's reply, the nonce of the click it answers. */
     nonce?: string;
     flags?: number;
@@ -371,7 +380,7 @@ function makeApi(server: TempVoiceServer, channelId: string, alive: () => boolea
         },
 
         // Clicks a panel button and resolves with the first bot reply to that click that the parser accepts.
-        clickButton<T>(panel: Message, customId: string, parse?: (components: Component[] | undefined) => T | null) {
+        clickButton<T>(panel: ClickTarget, customId: string, parse?: (components: Component[] | undefined, reply: ClickTarget) => T | null) {
             const button = findComponent(panel.components, customId);
             const channel = ChannelStore.getChannel(panel.channel_id);
             if (!button || button.disabled || !channel) {
@@ -382,7 +391,7 @@ function makeApi(server: TempVoiceServer, channelId: string, alive: () => boolea
             return new Promise<T | null>(resolve => {
                 const listener = ({ message }: { message: RawMessage; }) => {
                     if (!parse || message.author?.id !== server.botId() || message.interaction_metadata?.interacted_message_id !== panel.id) return;
-                    const parsed = parse(message.components);
+                    const parsed = parse(message.components, message);
                     if (parsed) done(parsed);
                 };
                 const done = (value: T | null) => {
@@ -399,7 +408,7 @@ function makeApi(server: TempVoiceServer, channelId: string, alive: () => boolea
                     messageFlags: panel.flags,
                     customId,
                     componentId: button.id,
-                    applicationId: panel.applicationId ?? panel.author.id,
+                    applicationId: panel.applicationId ?? server.botId(),
                     channelId: channel.id,
                     guildId: channel.guild_id
                 }).catch(err => {

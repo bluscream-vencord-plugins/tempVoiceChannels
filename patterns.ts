@@ -109,7 +109,8 @@ export const PATTERNS = {
         /** A bot's reply to a click, or the update that fills in its "thinking" placeholder. */
         botReplied: ["MESSAGE_CREATE", "MESSAGE_UPDATE"] satisfies FluxEvents[],
         messageArrived: ["MESSAGE_CREATE", "LOAD_MESSAGES_SUCCESS"] satisfies FluxEvents[],
-        channelUpdated: ["CHANNEL_UPDATES"] satisfies FluxEvents[],
+        /** A channel's settings or permissions changed, or someone joined or left it, e.g. because they were banned. */
+        channelUpdated: ["CHANNEL_UPDATES", "VOICE_STATE_UPDATES"] satisfies FluxEvents[],
         /** ComponentDispatch event that scrolls the open chat to the newest message. */
         scrollToPresent: "SCROLLTO_PRESENT"
     },
