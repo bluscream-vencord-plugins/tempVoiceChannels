@@ -150,8 +150,8 @@ export interface TempVoiceServer {
     otherIds?(userId: string): { id: string; source: string; }[];
     /** Runs when you join a channel that isn't your own new one and that has other people in it. */
     onJoinOthers?(api: TempVoiceApi, channelId: string, others: string[]): Promise<void>;
-    /** Whether the bot treats this user as the channel's owner, e.g. from a permission it gives owners. Covers transfers and channels from before a reload. */
-    isOwner?(channel: Channel, userId: string): boolean;
+    /** Whether the bot treats this user as the channel's owner, e.g. from a permission it gives owners. Covers transfers and channels from before a reload. Undefined when the channel doesn't show it; then the bot's creation message counts. */
+    isOwner?(channel: Channel, userId: string): boolean | undefined;
     /**
      * Called right when you leave a channel you own. Return a flow that runs while you're still in it, so you can
      * rejoin later, or null when nothing needs doing (then the leave isn't held back at all).
@@ -203,6 +203,8 @@ const openSettings = (server: TempVoiceServer) => openPluginModal(plugins[server
 
 interface RawMessage {
     id: string;
+    /** On a bot's reply, the nonce of the click it answers. */
+    nonce?: string;
     flags?: number;
     content?: string;
     author?: { id: string; };
@@ -281,7 +283,7 @@ let request: CreateRequest | null = null;
 /** Your new channel while its preset is applied; joins there aren't treated as joining someone else. */
 let settingUp: string | null = null;
 let lastVoiceChannel: string | null = null;
-/** Channels the bot said you created, this session. Only used for servers without isOwner. */
+/** Channels the bot said you created, this session. Used when the server's isOwner is missing or can't tell. */
 const ownChannels = new Set<string>();
 const ownerLookups = new Set<string>();
 /**
@@ -459,7 +461,7 @@ function makeApi(server: TempVoiceServer, channelId: string, alive: () => boolea
             const timer = setTimeout(() => resolveReply("timeout"), 15_000);
             const listener = ({ message }: { message: RawMessage; }) => {
                 if (message.author?.id !== server.botId() || message.interaction_metadata?.interacted_message_id !== panel.id) return;
-                if (message.interaction_metadata.user?.id !== UserStore.getCurrentUser().id) return;
+                if (message.interaction_metadata.user?.id !== UserStore.getCurrentUser().id || (message.nonce && message.nonce !== nonce)) return;
                 if ((message.flags ?? 0) & PATTERNS.loadingFlag) return;
                 // A reply with only buttons may belong to another panel click, like the Activision ID list.
                 const hasButtons = [...walkComponents(message.components)].some(c => c.type === PATTERNS.componentTypes.button);
@@ -613,7 +615,7 @@ function onCreated(server: TempVoiceServer, creatorId: string, channelId: string
 }
 
 function ownsChannel(server: TempVoiceServer, channel: Channel) {
-    return server.isOwner ? server.isOwner(channel, UserStore.getCurrentUser().id) : ownChannels.has(channel.id);
+    return server.isOwner?.(channel, UserStore.getCurrentUser().id) ?? ownChannels.has(channel.id);
 }
 
 let banning = false;
