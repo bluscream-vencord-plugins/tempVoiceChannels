@@ -162,6 +162,8 @@ export interface TempVoiceServer {
     isBanned?(channelId: string, userId: string): boolean;
     /** Bans someone from your channel through the bot. Resolves true once they're banned, false after telling you it failed. */
     banUser?(api: TempVoiceApi, channelId: string, userId: string): Promise<boolean>;
+    /** Lifts a ban from your channel through the bot. Needs isBanned. Resolves like banUser. */
+    unbanUser?(api: TempVoiceApi, channelId: string, userId: string): Promise<boolean>;
 }
 
 /** A bot message whose buttons can be clicked: its panel, or a reply to an earlier click. */
@@ -635,6 +637,8 @@ let banning = false;
 const banTried = new Set<string>();
 /** How often each person was tried while you're in this channel, across their rejoins. */
 const banAttempts = new Map<string, number>();
+/** People just taken off the auto-ban list, to unban if they turn out to be banned from your channel. */
+const unbans = new Set<string>();
 
 const userName = (userId: string) => UserStore.getUser(userId)?.username ?? userId;
 
@@ -646,26 +650,50 @@ function autoBanNote(who: string) {
     return `${who} will be banned from voice channels you own while you're in them. This works on ${humanFriendlyJoin(names)}.`;
 }
 
-/** The next person on the auto-ban list who is in the channel you own and are in. */
-function nextBan() {
+/** The channel you're in, if it's yours. */
+function myOwnChannel() {
     const channelId = myVoiceChannel();
     const server = managedServer(channelId);
     const channel = channelId ? ChannelStore.getChannel(channelId) : undefined;
+    return server && channel && ownsChannel(server, channel) ? { server, channel } : null;
+}
+
+function bannedFromMine(userId: string) {
+    const own = myOwnChannel();
+    return !!own?.server.unbanUser && !!own.server.isBanned?.(own.channel.id, userId);
+}
+
+/** The next person to unban from the channel you own and are in, or on the auto-ban list and in it. */
+function nextBan() {
+    const own = myOwnChannel();
     // Preset and leave flows use the same panel and forms, so bans wait for them.
-    if (!settings.store.autoBan || !server?.banUser || !channel || settingUp === channelId || hold || !ownsChannel(server, channel)) return null;
+    if (!own || settingUp === own.channel.id || hold) return null;
+    const { server, channel } = own;
+    const unban = [...unbans].find(bannedFromMine);
+    if (unban) return { server, channelId: channel.id, userId: unban, unban: true };
+    if (!settings.store.autoBan || !server.banUser) return null;
     const present = VoiceStateStore.getVoiceStatesForChannel(channel.id);
     const userId = settings.store.autoBans.find(id => id in present && !banTried.has(id)
         && (banAttempts.get(id) ?? 0) < PATTERNS.maxBanAttempts && !server.isBanned?.(channel.id, id));
-    return userId ? { server, channelId: channel.id, userId } : null;
+    return userId ? { server, channelId: channel.id, userId, unban: false } : null;
 }
 
-/** Bans everyone on the auto-ban list from your channel, one at a time, without opening its chat. */
+/** Bans everyone on the auto-ban list from your channel and unbans who was taken off it, one at a time, without opening its chat. */
 async function enforceBans() {
     if (banning) return;
     banning = true;
     try {
         for (let next = nextBan(); next; next = nextBan()) {
-            const { server, channelId, userId } = next;
+            const { server, channelId, userId, unban } = next;
+            if (unban) {
+                unbans.delete(userId);
+                await runFlow(server, channelId, async api => {
+                    if (await server.unbanUser?.(api, channelId, userId))
+                        showToast({ text: `Unbanned ${userName(userId)} from your channel.`, variant: "success" });
+                }, () => !hold && !settings.store.autoBans.includes(userId));
+                await sleep(PATTERNS.banGapMs);
+                continue;
+            }
             const attempt = (banAttempts.get(userId) ?? 0) + 1;
             banTried.add(userId);
             banAttempts.set(userId, attempt);
@@ -679,6 +707,8 @@ async function enforceBans() {
         }
     } finally {
         banning = false;
+        // Whoever is left isn't banned, and shouldn't be unbanned if you ban them yourself later.
+        unbans.clear();
     }
 }
 
@@ -687,6 +717,8 @@ function setAutoBan(userId: string, banned: boolean) {
     settings.store.autoBans = banned ? [...others, userId] : others;
     banTried.delete(userId);
     banAttempts.delete(userId);
+    if (banned) unbans.delete(userId);
+    else unbans.add(userId);
     enforceBans();
 }
 
@@ -1065,16 +1097,17 @@ export default definePlugin({
         },
         {
             name: "voiceunban",
-            description: "Take someone off your auto-ban list for temp voice channels.",
+            description: "Take someone off your auto-ban list and unban them from the voice channel you own and are in.",
             inputType: ApplicationCommandInputType.BUILT_IN,
             options: [{ name: "user", description: "Their user ID or a mention.", type: ApplicationCommandOptionType.STRING, required: true }],
             execute(args, ctx) {
                 const id = findOption(args, "user", "").match(PATTERNS.userInput)?.[1];
-                const listed = !!id && settings.store.autoBans.includes(id);
-                if (listed) setAutoBan(id, false);
-                sendBotMessage(ctx.channel.id, {
-                    content: listed ? `<@${id}> is off your auto-ban list. A ban in a channel that's still open stays until you unban them there.` : "They're not on your auto-ban list."
-                });
+                const reply = (content: string) => { sendBotMessage(ctx.channel.id, { content }); };
+                if (!id) return reply("That's not a user ID or mention.");
+                const listed = settings.store.autoBans.includes(id);
+                const banned = bannedFromMine(id);
+                setAutoBan(id, false);
+                reply(`<@${id}> ${listed ? "is off your auto-ban list" : "wasn't on your auto-ban list"}${banned ? ", unbanning them from your channel now." : "."}`);
             }
         },
         {
