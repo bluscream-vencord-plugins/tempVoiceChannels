@@ -13,6 +13,9 @@ export const PATTERNS = {
     /** A mention of the given user in message content, with or without the old nickname form. */
     mention: (userId: string) => new RegExp(`<@!?${userId}>`),
 
+    /** A user ID on its own or as a mention, as typed into a command. */
+    userInput: /^\s*(?:<@!?)?(\d{17,20})>?\s*$/,
+
     /** Kinds of IDs the profile scanner can find. Server plugins pick the ones that matter on their server. */
     idKinds: {
         /**
@@ -49,6 +52,8 @@ export const PATTERNS = {
         user: "user-context"
     },
 
+    /** Discord interaction type for using a button or select on a bot's message. */
+    componentInteraction: 3,
     /** Discord interaction type for submitting a bot's form. */
     modalSubmitInteraction: 5,
     /** Optional plugin with a clipboard copy that works while Discord isn't focused. */
@@ -59,6 +64,11 @@ export const PATTERNS = {
     maxRateLimitWaitMs: 10_000,
     /** Extra wait on top of `retry_after`, so the retry doesn't land right at the limit's edge. */
     rateLimitPaddingMs: 250,
+
+    /** Message flag of a bot's "thinking" placeholder; the real reply follows as an update. */
+    loadingFlag: 128,
+    /** Pause between two automatic bans, so their clicks don't hit Discord's interaction rate limit. */
+    banGapMs: 3000,
 
     /** How many recent messages to load when looking for a bot's message in a channel. */
     messageFetchLimit: 50,
@@ -72,8 +82,18 @@ export const PATTERNS = {
     /** Discord message component types the plugins read or fill in. */
     componentTypes: {
         actionRow: 1,
+        button: 2,
+        stringSelect: 3,
         textInput: 4,
+        userSelect: 5,
+        mentionableSelect: 7,
+        section: 9,
         textDisplay: 10,
+        thumbnail: 11,
+        mediaGallery: 12,
+        file: 13,
+        separator: 14,
+        container: 17,
         label: 18
     },
 
@@ -82,6 +102,8 @@ export const PATTERNS = {
         messageCreate: "MESSAGE_CREATE" satisfies FluxEvents,
         /** A bot panel can arrive new, get edited, or come in with a batch of loaded messages. */
         panelChanged: ["MESSAGE_CREATE", "MESSAGE_UPDATE", "LOAD_MESSAGES_SUCCESS"] satisfies FluxEvents[],
+        /** A bot's reply to a click, or the update that fills in its "thinking" placeholder. */
+        botReplied: ["MESSAGE_CREATE", "MESSAGE_UPDATE"] satisfies FluxEvents[],
         messageArrived: ["MESSAGE_CREATE", "LOAD_MESSAGES_SUCCESS"] satisfies FluxEvents[],
         channelUpdated: ["CHANNEL_UPDATES"] satisfies FluxEvents[],
         /** ComponentDispatch event that scrolls the open chat to the newest message. */

@@ -15,6 +15,7 @@ export interface Component {
     content?: string;
     value?: string;
     disabled?: boolean;
+    options?: { value: string; }[];
     components?: Component[];
     component?: Component;
     accessory?: Component;
@@ -32,6 +33,26 @@ export function* walkComponents(list: unknown[] | undefined): Generator<Componen
         yield* walkComponents([...c.components ?? [], c.component, c.accessory]);
     }
 }
+
+const types = PATTERNS.componentTypes;
+/** Layout, text and buttons: everything that doesn't take a value. */
+const PASSIVE_TYPES = new Set([types.actionRow, types.button, types.section, types.textDisplay, types.thumbnail, types.mediaGallery, types.file, types.separator, types.container, types.label]);
+
+/**
+ * The one field in a bot's message or form that can take this user: a user select, a list that has them, or a text
+ * field for their ID. Null when there's none or more than one field, since guessing could fill in the wrong one.
+ */
+export function findUserPicker(list: unknown[] | undefined, userId: string) {
+    const inputs = [...walkComponents(list)].filter(c => !PASSIVE_TYPES.has(c.type));
+    if (inputs.length !== 1) return null;
+    const [input] = inputs;
+    if (input.type === types.stringSelect) return input.options?.some(o => o.value === userId) ? input : null;
+    return input.type === types.userSelect || input.type === types.mentionableSelect || input.type === types.textInput ? input : null;
+}
+
+/** Types and custom IDs only, for logging a bot reply the plugin doesn't know without its text. */
+export const describeComponents = (list: unknown[] | undefined) =>
+    [...walkComponents(list)].map(c => `${c.type}:${c.customId ?? c.custom_id ?? ""}`).join(" ");
 
 export function findComponent(list: unknown[] | undefined, customId: string) {
     for (const c of walkComponents(list))
