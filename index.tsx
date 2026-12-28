@@ -16,6 +16,7 @@ import { openPluginModal } from "@components/settings/tabs/plugins/PluginModal";
 import { copyWithToast } from "@utils/discord";
 import { Logger } from "@utils/Logger";
 import { pluralize, sleep } from "@utils/misc";
+import { humanFriendlyJoin } from "@utils/text";
 import definePlugin, { OptionType } from "@utils/types";
 import type { Channel, FluxEvents, Guild, Message, User } from "@vencord/discord-types";
 import { findByCodeLazy } from "@webpack";
@@ -78,7 +79,7 @@ const settings = definePluginSettings({
     },
     autoBan: {
         type: OptionType.BOOLEAN,
-        description: "When someone on your auto-ban list is in a voice channel you own, ban them through the server's bot in the background.",
+        description: "When someone on your auto-ban list is in a voice channel you own while you're in it too, ban them through the server's bot in the background. Only works on servers whose plugin supports it.",
         default: true,
         onChange: () => enforceBans()
     },
@@ -156,6 +157,8 @@ export interface TempVoiceServer {
      * rejoin later, or null when nothing needs doing (then the leave isn't held back at all).
      */
     prepareLeave?(channel: Channel): ((api: TempVoiceApi) => Promise<void>) | null;
+    /** Whether this user is already banned from the channel, so they aren't banned again. */
+    isBanned?(channelId: string, userId: string): boolean;
     /** Bans someone from your channel through the bot. Resolves true once they're banned, false after telling you it failed. */
     banUser?(api: TempVoiceApi, channelId: string, userId: string): Promise<boolean>;
 }
@@ -204,7 +207,7 @@ interface RawMessage {
     content?: string;
     author?: { id: string; };
     components?: Component[];
-    interaction_metadata?: { interacted_message_id?: string; };
+    interaction_metadata?: { interacted_message_id?: string; user?: { id: string; }; };
 }
 
 interface ModalCreate {
@@ -213,6 +216,8 @@ interface ModalCreate {
     customId: string;
     application: { id: string; };
     components: Component[];
+    /** The nonce of the click that opened the form. */
+    nonce?: string;
 }
 
 const { actionRow, stringSelect, textInput, userSelect, mentionableSelect, textDisplay, label } = PATTERNS.componentTypes;
@@ -242,8 +247,9 @@ type SubmitResult = "sent" | "failed" | "unsupported" | "timeout";
 interface PendingModal {
     channelId: string;
     applicationId: string;
-    /** Unset accepts any form of the app, for one whose fields only need the user in pickUserId. */
+    /** The form's custom id, or the nonce of the click that opens it when the id isn't known. */
     modalId?: string;
+    nonce?: string;
     values: ModalValues;
     pickUserId?: string;
     resolve(result: SubmitResult): void;
@@ -253,7 +259,7 @@ interface PendingModal {
 function postInteraction(body: Record<string, unknown>, retried = false): Promise<void> {
     return RestAPI.post({
         url: Constants.Endpoints.INTERACTIONS,
-        body: { ...body, session_id: AuthenticationStore.getSessionId(), nonce: SnowflakeUtils.fromTimestamp(Date.now()) }
+        body: { session_id: AuthenticationStore.getSessionId(), nonce: SnowflakeUtils.fromTimestamp(Date.now()), ...body }
     }).then(() => { }, async (err: { status?: number; body?: { retry_after?: number; }; }) => {
         const retryAfter = err?.status === PATTERNS.rateLimitedStatus ? err.body?.retry_after : undefined;
         if (retried || retryAfter === undefined || retryAfter * 1000 > PATTERNS.maxRateLimitWaitMs) throw err;
@@ -453,24 +459,39 @@ function makeApi(server: TempVoiceServer, channelId: string, alive: () => boolea
             const timer = setTimeout(() => resolveReply("timeout"), 15_000);
             const listener = ({ message }: { message: RawMessage; }) => {
                 if (message.author?.id !== server.botId() || message.interaction_metadata?.interacted_message_id !== panel.id) return;
+                if (message.interaction_metadata.user?.id !== UserStore.getCurrentUser().id) return;
                 if ((message.flags ?? 0) & PATTERNS.loadingFlag) return;
                 // A reply with only buttons may belong to another panel click, like the Activision ID list.
                 const hasButtons = [...walkComponents(message.components)].some(c => c.type === PATTERNS.componentTypes.button);
                 if (findUserPicker(message.components, userId) || !hasButtons) return resolveReply(message);
                 serverLogger.info(`${what}: skipped a bot reply with buttons only`, describeComponents(message.components));
             };
-            const mine: PendingModal = { channelId, applicationId, values: {}, pickUserId: userId, resolve: resolveReply };
+            // Sent with our own nonce, so a form you open yourself meanwhile isn't mistaken for this one.
+            const nonce = SnowflakeUtils.fromTimestamp(Date.now());
+            const mine: PendingModal = { channelId, applicationId, nonce, values: {}, pickUserId: userId, resolve: resolveReply };
             pendingModal = mine;
             PATTERNS.events.botReplied.forEach(e => FluxDispatcher.subscribe(e, listener));
             try {
-                api.clickButton(panel, button);
+                postInteraction({
+                    type: PATTERNS.componentInteraction,
+                    nonce,
+                    application_id: applicationId,
+                    channel_id: channelId,
+                    guild_id: server.guildId(),
+                    message_id: panel.id,
+                    message_flags: panel.flags,
+                    data: { component_type: found.type, custom_id: button }
+                }).catch(err => {
+                    serverLogger.error(`${what}: clicking ${button} failed`, err);
+                    resolveReply("failed");
+                });
                 const reply = await replied;
                 ensureAlive();
                 if (typeof reply === "string") {
                     if (reply !== "sent") {
                         fail({
                             timeout: `${what} didn't go through. The bot didn't answer with a way to pick someone.`,
-                            failed: `${what} didn't go through. Sending the form to the bot failed.`,
+                            failed: `${what} didn't go through. Sending the request to the bot failed.`,
                             unsupported: `${what} needs something this plugin can't fill in, so the bot's form is shown instead.`
                         }[reply]);
                         return false;
@@ -597,9 +618,19 @@ function ownsChannel(server: TempVoiceServer, channel: Channel) {
 
 let banning = false;
 /** People already tried in the channel you're in, so a failed ban isn't repeated until they join again. */
-const banAttempts = new Set<string>();
+const banTried = new Set<string>();
+/** How often each person was tried while you're in this channel, across their rejoins. */
+const banAttempts = new Map<string, number>();
 
 const userName = (userId: string) => UserStore.getUser(userId)?.username ?? userId;
+
+/** What being on the auto-ban list means for someone right now. */
+function autoBanNote(who: string) {
+    const names = [...servers.values()].filter(s => s.banUser).map(s => GuildStore.getGuild(s.guildId())?.name ?? s.name);
+    if (!settings.store.autoBan) return `${who} is on your auto-ban list, but auto-ban is turned off in the TempVoiceChannels settings.`;
+    if (!names.length) return `${who} is on your auto-ban list, but no plugin that can ban on a server is enabled.`;
+    return `${who} will be banned from voice channels you own while you're in them. This works on ${humanFriendlyJoin(names)}.`;
+}
 
 /** The next person on the auto-ban list who is in the channel you own and are in. */
 function nextBan() {
@@ -609,7 +640,8 @@ function nextBan() {
     // Preset and leave flows use the same panel and forms, so bans wait for them.
     if (!settings.store.autoBan || !server?.banUser || !channel || settingUp === channelId || hold || !ownsChannel(server, channel)) return null;
     const present = VoiceStateStore.getVoiceStatesForChannel(channel.id);
-    const userId = settings.store.autoBans.find(id => id in present && !banAttempts.has(id));
+    const userId = settings.store.autoBans.find(id => id in present && !banTried.has(id)
+        && (banAttempts.get(id) ?? 0) < PATTERNS.maxBanAttempts && !server.isBanned?.(channel.id, id));
     return userId ? { server, channelId: channel.id, userId } : null;
 }
 
@@ -620,11 +652,15 @@ async function enforceBans() {
     try {
         for (let next = nextBan(); next; next = nextBan()) {
             const { server, channelId, userId } = next;
-            banAttempts.add(userId);
+            const attempt = (banAttempts.get(userId) ?? 0) + 1;
+            banTried.add(userId);
+            banAttempts.set(userId, attempt);
             await runFlow(server, channelId, async api => {
                 if (await server.banUser?.(api, channelId, userId))
                     showToast({ text: `Banned ${userName(userId)} from your channel.`, variant: "success" });
-            }, () => !hold);
+                else if (attempt >= PATTERNS.maxBanAttempts)
+                    fail(`Banning ${userName(userId)} failed ${attempt} times, so it won't be tried again until you rejoin a channel.`);
+            }, () => !hold && settings.store.autoBan && settings.store.autoBans.includes(userId));
             await sleep(PATTERNS.banGapMs);
         }
     } finally {
@@ -635,6 +671,7 @@ async function enforceBans() {
 function setAutoBan(userId: string, banned: boolean) {
     const others = settings.store.autoBans.filter(id => id !== userId);
     settings.store.autoBans = banned ? [...others, userId] : others;
+    banTried.delete(userId);
     banAttempts.delete(userId);
     enforceBans();
 }
@@ -754,7 +791,7 @@ function onOthersJoined(voiceStates: VoiceStateChange[]) {
     const me = UserStore.getCurrentUser().id;
     const joined = voiceStates.filter(s => s.userId !== me && s.channelId === mine && s.oldChannelId !== mine).map(s => s.userId);
     if (!joined.length) return;
-    joined.forEach(id => banAttempts.delete(id));
+    joined.forEach(id => banTried.delete(id));
     enforceBans();
     const server = managedServer(mine);
     if (server) scanFor(server, mine, joined, false);
@@ -856,7 +893,7 @@ const autoBanMenu: NavContextMenuPatchCallback = (children, { user }: { user?: U
             checked={banned}
             action={() => {
                 setAutoBan(user.id, !banned);
-                showToast({ text: banned ? `${user.username} is off your auto-ban list.` : `${user.username} will be banned whenever they join your channel.` });
+                showToast({ text: banned ? `${user.username} is off your auto-ban list.` : autoBanNote(user.username) });
             }}
         />
     );
@@ -937,6 +974,7 @@ export default definePlugin({
             held.cancelled = true;
         }
         ownChannels.clear();
+        banTried.clear();
         banAttempts.clear();
         clearRequest();
         pendingModal?.resolve("timeout");
@@ -950,7 +988,7 @@ export default definePlugin({
     interceptModal(e: ModalCreate) {
         const pending = pendingModal;
         // Only the app whose panel button was clicked is answered, so another app's form with the same id is shown as usual.
-        if (!pending || e.channelId !== pending.channelId || (pending.modalId !== undefined && e.customId !== pending.modalId) || e.application.id !== pending.applicationId) return false;
+        if (!pending || e.channelId !== pending.channelId || (pending.nonce ? e.nonce !== pending.nonce : e.customId !== pending.modalId) || e.application.id !== pending.applicationId) return false;
         let { values } = pending;
         const picker = pending.pickUserId ? findUserPicker(e.components, pending.pickUserId) : null;
         if (picker && pending.pickUserId) values = { [picker.customId ?? picker.custom_id ?? ""]: pending.pickUserId };
@@ -985,7 +1023,7 @@ export default definePlugin({
     commands: [
         {
             name: "voiceban",
-            description: "Automatically ban someone whenever they join a temp voice channel you own.",
+            description: "Automatically ban someone from temp voice channels you own while you're in them.",
             inputType: ApplicationCommandInputType.BUILT_IN,
             options: [{ name: "user", description: "Their user ID or a mention. They don't have to be on this server.", type: ApplicationCommandOptionType.STRING, required: true }],
             async execute(args, ctx) {
@@ -995,11 +1033,14 @@ export default definePlugin({
                 if (id === UserStore.getCurrentUser().id) return reply("You can't ban yourself.");
                 try {
                     await UserUtils.getUser(id);
-                } catch {
-                    return reply(`Discord doesn't know a user with the ID ${id}, so nothing was added.`);
+                } catch (err) {
+                    if (typeof err === "object" && err !== null && "status" in err && err.status === PATTERNS.notFoundStatus)
+                        return reply(`Discord doesn't know a user with the ID ${id}, so nothing was added.`);
+                    logger.warn("Looking up a user to auto-ban failed", err);
+                    return reply("Couldn't check that user with Discord, so nothing was added. Try again in a moment.");
                 }
                 setAutoBan(id, true);
-                reply(`<@${id}> will be banned whenever they join your channel.${settings.store.autoBan ? "" : " Auto-ban is turned off in the TempVoiceChannels settings right now."}`);
+                reply(autoBanNote(`<@${id}>`));
             }
         },
         {
@@ -1035,6 +1076,7 @@ export default definePlugin({
             const previous = lastVoiceChannel;
             if (current === previous) return onOthersJoined(voiceStates);
             lastVoiceChannel = current;
+            banTried.clear();
             banAttempts.clear();
             if (previous) {
                 forgetScanned(previous);

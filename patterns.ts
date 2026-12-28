@@ -69,6 +69,10 @@ export const PATTERNS = {
     loadingFlag: 128,
     /** Pause between two automatic bans, so their clicks don't hit Discord's interaction rate limit. */
     banGapMs: 3000,
+    /** How often someone is tried while you're in a channel, so a ban that never works doesn't click forever as they rejoin. */
+    maxBanAttempts: 3,
+    /** Discord's "not found" status, e.g. for a user ID that doesn't exist. */
+    notFoundStatus: 404,
 
     /** How many recent messages to load when looking for a bot's message in a channel. */
     messageFetchLimit: 50,
