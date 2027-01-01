@@ -60,6 +60,7 @@ function channelReasons({ server, channel }: JoinFacts, userId: string): Reason[
 /** Whether the plugin would ban them once they're in. */
 export function banReason({ server, autoBan, listed, whitelisted }: JoinFacts, userId: string): Reason {
     if (!autoBan) return { ok: true, text: "Auto-ban is turned off, so nobody gets banned." };
+    if (!server.banUser) return { ok: true, text: "This server's plugin can't ban, so nobody gets banned here." };
     if (listed) return { ok: false, text: "They're on your auto-ban list." };
     if (whitelisted) return { ok: true, text: "They're on your whitelist." };
     if (UserStore.getUser(userId)?.bot) return { ok: true, text: "They're a bot, and bots don't need the roles you require." };

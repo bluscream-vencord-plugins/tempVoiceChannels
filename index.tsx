@@ -537,8 +537,8 @@ function makeApi(server: TempVoiceServer, channelId: string, alive: () => boolea
             const mine: PendingModal = { channelId, applicationId, nonce, values: {}, pickUserId: userId, resolve: resolveReply };
             pendingModal = mine;
             PATTERNS.events.botReplied.forEach(e => FluxDispatcher.subscribe(e, listener));
-            log(`-# ${what}: pressed ${found.label ? `"${found.label}"` : `\`${button}\``}, next is picking them in the bot's reply.`);
             try {
+                log(`-# ${what}: pressed ${found.label ? `"${found.label}"` : `\`${button}\``}, next is picking them in the bot's reply.`);
                 postInteraction({
                     type: PATTERNS.componentInteraction,
                     nonce,
@@ -698,8 +698,8 @@ const banAttempts = new Map<string, number>();
 const banNow = new Set<string>();
 /** People just taken off the auto-ban list, to unban if they turn out to be banned from your channel. */
 const unbans = new Set<string>();
-/** People who got the required roles or were whitelisted, and were already tried to unban in the channel you're in. */
-const roleUnbanTried = new Set<string>();
+/** How often each person who got the required roles or was whitelisted was tried to unban in the channel you're in. */
+const roleUnbanTries = new Map<string, number>();
 
 /** The configured wait before a ban in milliseconds, up to one second shorter or longer. */
 function randomBanDelay() {
@@ -773,21 +773,25 @@ function nextBan() {
     for (const id of roleBansIn(channel.id)) {
         // The ban failed or you lifted it, so if you ban them yourself later, that one stays.
         if (!server.isBanned?.(channel.id, id)) forgetRoleBan(channel.id, id);
-        else if (!isAllowed(server, id)) roleUnbanTried.delete(id);
+        else if (!isAllowed(server, id)) roleUnbanTries.delete(id);
     }
     const unban = [...unbans].find(bannedFromMine)
-        ?? bannedForRoles(own).find(id => !roleUnbanTried.has(id) && isAllowed(server, id));
+        ?? bannedForRoles(own).find(id => !roleUnbanTries.has(id) && isAllowed(server, id));
     if (unban) return { server, channelId: channel.id, userId: unban, unban: true };
-    if (!settings.store.autoBan || !server.banUser) return null;
+    // After the bans, since a try that fails can take a while.
+    const retry = bannedForRoles(own).find(id => (roleUnbanTries.get(id) ?? 0) < PATTERNS.maxBanAttempts && isAllowed(server, id));
+    const next = retry ? { server, channelId: channel.id, userId: retry, unban: true } : null;
+    if (!settings.store.autoBan || !server.banUser) return next;
     logDecisions(server, channel.id);
     const me = UserStore.getCurrentUser().id;
     const userId = Object.keys(VoiceStateStore.getVoiceStatesForChannel(channel.id)).find(id => id !== me && !banTried.has(id)
         && (banAttempts.get(id) ?? 0) < PATTERNS.maxBanAttempts && !server.isBanned?.(channel.id, id) && shouldBan(server, id));
-    return userId ? { server, channelId: channel.id, userId, unban: false } : null;
+    return userId ? { server, channelId: channel.id, userId, unban: false } : next;
 }
 
 /** Why a ban or unban was cancelled: you left, or `otherwise`. */
-function stopReason(channelId: string, otherwise: string) {
+function stopReason(server: TempVoiceServer, channelId: string, otherwise: string) {
+    if (servers.get(server.name) !== server) return `${server.name} was turned off.`;
     if (hold) return "You're leaving the channel.";
     return myVoiceChannel() === channelId ? otherwise : "You left the channel.";
 }
@@ -801,11 +805,11 @@ export async function enforceBans() {
             const { server, channelId, userId, unban } = next;
             if (unban) {
                 const offList = unbans.delete(userId);
-                if (!offList) roleUnbanTried.add(userId);
+                if (!offList) roleUnbanTries.set(userId, (roleUnbanTries.get(userId) ?? 0) + 1);
                 const whitelisted = settings.store.whitelist.includes(userId);
                 const why = whitelisted ? "They're on your whitelist."
                     : offList ? "You took them off your auto-ban list."
-                        : server.requiredRoles && checkRequirement(server.guildId(), server.requiredRoles(), userId).why;
+                        : server.requiredRoles && checkRequirement(server.guildId(), server.requiredRoles(), userId).why || "You don't require any roles.";
                 logToChat(channelId, `🔓 Unbanning <@${userId}>. ${why}`);
                 const stopped = await runFlow(server, channelId, async api => {
                     if (!await server.unbanUser?.(api, channelId, userId)) return;
@@ -813,7 +817,7 @@ export async function enforceBans() {
                     api.log(`🔓 <@${userId}> is unbanned.`);
                     showToast({ text: `Unbanned ${userName(userId)} from your channel${offList ? "" : ", they're allowed in now"}.`, variant: "success" });
                 }, () => !hold && !settings.store.autoBans.includes(userId) && (offList || !!isAllowed(server, userId)));
-                if (stopped) logToChat(channelId, `✋ Stopped unbanning <@${userId}>. ${stopReason(channelId, "They're not allowed in anymore.")}`);
+                if (stopped) logToChat(channelId, `✋ Stopped unbanning <@${userId}>. ${stopReason(server, channelId, "They're not allowed in anymore.")}`);
                 await sleep(PATTERNS.banGapMs);
                 continue;
             }
@@ -821,30 +825,34 @@ export async function enforceBans() {
             banTried.add(userId);
             banAttempts.set(userId, attempt);
             const forRoles = !settings.store.autoBans.includes(userId);
-            if (forRoles) {
-                // Before the ban, so it's remembered even if you leave while the bot is still applying it.
-                rememberRoleBan(channelId, userId);
-                roleUnbanTried.delete(userId);
-            }
             const delay = banNow.delete(userId) ? 0 : randomBanDelay();
             logToChat(channelId, `🔨 Banning <@${userId}>${delay ? ` in ${(delay / 1000).toFixed(1)} seconds` : ""}, attempt ${attempt} of ${PATTERNS.maxBanAttempts}. ${banReason(joinFacts(server, userId), userId).text}`);
             const stopped = await runFlow(server, channelId, async api => {
-                // banUser pauses before its first click, which stops here if they're allowed in by then or you left.
                 await sleep(delay);
+                // Stops here if they're allowed in by now or you left.
+                await api.pause(0, 0);
+                if (server.isBanned?.(channelId, userId)) return api.log(`🔨 <@${userId}> was already banned by hand, so that ban stays.`);
+                if (forRoles) {
+                    // Before the ban, so it's remembered even if you leave while the bot is still applying it.
+                    rememberRoleBan(channelId, userId);
+                    roleUnbanTries.delete(userId);
+                }
                 if (await server.banUser?.(api, channelId, userId)) {
                     api.log(`🔨 <@${userId}> is banned.`);
                     showToast({ text: `Banned ${userName(userId)} from your channel${forRoles ? ", they don't have the required roles" : ""}.`, variant: "success" });
                 } else if (attempt >= PATTERNS.maxBanAttempts)
                     api.fail(`Banning ${userName(userId)} failed ${attempt} times, so it won't be tried again until you rejoin a channel.`);
             }, () => !hold && settings.store.autoBan && shouldBan(server, userId));
-            if (stopped) logToChat(channelId, `✋ Stopped banning <@${userId}>. ${stopReason(channelId, banReason(joinFacts(server, userId), userId).text)}`);
+            if (stopped) logToChat(channelId, `✋ Stopped banning <@${userId}>. ${stopReason(server, channelId, banReason(joinFacts(server, userId), userId).text)}`);
             await sleep(PATTERNS.banGapMs);
         }
     } finally {
         banning = false;
-        // Whoever is left isn't banned, and shouldn't be unbanned if you ban them yourself later.
-        unbans.clear();
-        banNow.clear();
+        // Whoever is left isn't banned, and shouldn't be unbanned if you ban them yourself later. While a preset or leave runs, they still wait.
+        if (!hold && !settingUp) {
+            unbans.clear();
+            banNow.clear();
+        }
         watchRoleBans();
     }
 }
@@ -926,10 +934,10 @@ function holdLeave(action: VoiceChannelSelect) {
     const prepare = server.prepareLeave(channel);
     if (!prepare) return false;
 
+    logToChat(current, "🚪 You're leaving, so the channel is opened up first to let you back in.");
     const held: Hold = { channelId: current, action, cancelled: false };
     hold = held;
     showToast({ text: "Making sure you can get back into your channel before you leave. Leave again to skip this." });
-    logToChat(current, "🚪 You're leaving, so the channel is opened up first to let you back in.");
     Promise.race([
         runFlow(server, current, prepare, () => !held.cancelled).then(() => false),
         sleep(PATTERNS.leaveTimeoutMs).then(() => true)
@@ -1239,7 +1247,9 @@ export default definePlugin({
         ownChannels.clear();
         banTried.clear();
         banAttempts.clear();
-        roleUnbanTried.clear();
+        roleUnbanTries.clear();
+        unbans.clear();
+        banNow.clear();
         decisions.clear();
         clearRequest();
         pendingModal?.resolve("timeout");
@@ -1344,7 +1354,9 @@ export default definePlugin({
             lastVoiceChannel = current;
             banTried.clear();
             banAttempts.clear();
-            roleUnbanTried.clear();
+            roleUnbanTries.clear();
+            unbans.clear();
+            banNow.clear();
             watchRoleBans();
             if (previous) {
                 forgetScanned(previous);
