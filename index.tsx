@@ -7,7 +7,7 @@
 import { ApplicationCommandInputType, ApplicationCommandOptionType, findOption, sendBotMessage } from "@api/Commands";
 import { NavContextMenuPatchCallback } from "@api/ContextMenu";
 import * as DataStore from "@api/DataStore";
-import { plugins } from "@api/PluginManager";
+import { isPluginEnabled, plugins } from "@api/PluginManager";
 import { definePluginSettings } from "@api/Settings";
 import { Button } from "@components/Button";
 import { Flex } from "@components/Flex";
@@ -15,13 +15,15 @@ import { PencilIcon } from "@components/Icons";
 import { Paragraph } from "@components/Paragraph";
 import { openPluginModal } from "@components/settings/tabs/plugins/PluginModal";
 import { copyWithToast } from "@utils/discord";
+import { isTruthy } from "@utils/guards";
 import { Logger } from "@utils/Logger";
 import { pluralize, sleep } from "@utils/misc";
 import { humanFriendlyJoin } from "@utils/text";
 import definePlugin, { OptionType } from "@utils/types";
 import type { Channel, FluxEvents, Guild, Message, User } from "@vencord/discord-types";
 import { findByCodeLazy } from "@webpack";
-import { Alerts, AuthenticationStore, ChannelActions, ChannelRouter, ChannelStore, ComponentDispatch, Constants, FluxDispatcher, GuildMemberStore, GuildStore, IconUtils, Menu, MessageActions, MessageStore, moment, RestAPI, SelectedChannelStore, showToast, SnowflakeUtils, UserStore, UserUtils, useState, VoiceStateStore } from "@webpack/common";
+import { Alerts, AuthenticationStore, ChannelActions, ChannelRouter, ChannelStore, ComponentDispatch, Constants, FluxDispatcher, GuildMemberStore, GuildStore, IconUtils, lodash, Menu, MessageActions, MessageStore, moment, RestAPI, SelectedChannelStore, showToast, SnowflakeUtils, UserStore, UserUtils, useState, VoiceStateStore } from "@webpack/common";
+import type { ReactNode } from "react";
 
 import { Component, describeComponents, findComponent, findUserPicker, getText, walkComponents } from "./components";
 import { clearRememberedIds, loadRememberedIds, rememberedCount, rememberedIds } from "./idStore";
@@ -93,6 +95,16 @@ const settings = definePluginSettings({
     autoBans: {
         type: OptionType.CUSTOM,
         description: "IDs of the users on your auto-ban list.",
+        default: [] as string[]
+    },
+    whitelistMenu: {
+        type: OptionType.BOOLEAN,
+        description: "Show \"Whitelist for My Channels\" when right-clicking someone, on any server.",
+        default: true
+    },
+    whitelist: {
+        type: OptionType.CUSTOM,
+        description: "IDs of the users who are never auto-banned.",
         default: [] as string[]
     },
     keepRejoinable: {
@@ -642,7 +654,7 @@ const banTried = new Set<string>();
 const banAttempts = new Map<string, number>();
 /** People just taken off the auto-ban list, to unban if they turn out to be banned from your channel. */
 const unbans = new Set<string>();
-/** People who got the required roles and were already tried to unban in the channel you're in. */
+/** People who got the required roles or were whitelisted, and were already tried to unban in the channel you're in. */
 const roleUnbanTried = new Set<string>();
 
 const userName = (userId: string) => UserStore.getUser(userId)?.username ?? userId;
@@ -668,11 +680,12 @@ function bannedFromMine(userId: string) {
     return !!own?.server.unbanUser && !!own.server.isBanned?.(own.channel.id, userId);
 }
 
-const hasRoles = (server: TempVoiceServer, userId: string) =>
-    server.requiredRoles ? hasRequiredRoles(server.guildId(), server.requiredRoles(), userId) : true;
+/** Whether someone is whitelisted or has the roles you require. Undefined when Discord hasn't told us their roles. */
+const isAllowed = (server: TempVoiceServer, userId: string) =>
+    settings.store.whitelist.includes(userId) || !server.requiredRoles || hasRequiredRoles(server.guildId(), server.requiredRoles(), userId);
 
 const shouldBan = (server: TempVoiceServer, userId: string) => settings.store.autoBans.includes(userId)
-    || (hasRoles(server, userId) === false && !UserStore.getUser(userId)?.bot);
+    || (isAllowed(server, userId) === false && !UserStore.getUser(userId)?.bot);
 
 /** People still banned from your channel only because they were missing roles. */
 function bannedForRoles({ server, channel }: { server: TempVoiceServer; channel: Channel; }) {
@@ -685,8 +698,13 @@ function nextBan() {
     // Preset and leave flows use the same panel and forms, so bans wait for them.
     if (!own || settingUp === own.channel.id || hold) return null;
     const { server, channel } = own;
+    for (const id of roleBansIn(channel.id)) {
+        // The ban failed or you lifted it, so if you ban them yourself later, that one stays.
+        if (!server.isBanned?.(channel.id, id)) forgetRoleBan(channel.id, id);
+        else if (!isAllowed(server, id)) roleUnbanTried.delete(id);
+    }
     const unban = [...unbans].find(bannedFromMine)
-        ?? bannedForRoles(own).find(id => !roleUnbanTried.has(id) && hasRoles(server, id));
+        ?? bannedForRoles(own).find(id => !roleUnbanTried.has(id) && isAllowed(server, id));
     if (unban) return { server, channelId: channel.id, userId: unban, unban: true };
     if (!settings.store.autoBan || !server.banUser) return null;
     const me = UserStore.getCurrentUser().id;
@@ -708,8 +726,8 @@ export async function enforceBans() {
                 await runFlow(server, channelId, async api => {
                     if (!await server.unbanUser?.(api, channelId, userId)) return;
                     forgetRoleBan(channelId, userId);
-                    showToast({ text: `Unbanned ${userName(userId)} from your channel${offList ? "" : ", they have the required roles now"}.`, variant: "success" });
-                }, () => !hold && !settings.store.autoBans.includes(userId) && (offList || !!hasRoles(server, userId)));
+                    showToast({ text: `Unbanned ${userName(userId)} from your channel${offList ? "" : ", they're allowed in now"}.`, variant: "success" });
+                }, () => !hold && !settings.store.autoBans.includes(userId) && (offList || !!isAllowed(server, userId)));
                 await sleep(PATTERNS.banGapMs);
                 continue;
             }
@@ -738,20 +756,31 @@ export async function enforceBans() {
     }
 }
 
-/** Keeps Discord telling us when someone banned for missing roles gets them, while you're in the channel they're banned from. */
+/** Keeps Discord telling us when someone in your channel, or banned from it for missing roles, gets or loses a role while you're in it. */
 function watchRoleBans() {
     const own = myOwnChannel();
-    if (own) watchMembers(own.server.guildId(), bannedForRoles(own));
-    else watchMembers("", []);
+    if (!own) return watchMembers("", []);
+    const present = own.server.requiredRoles?.().ids.length ? Object.keys(VoiceStateStore.getVoiceStatesForChannel(own.channel.id)) : [];
+    watchMembers(own.server.guildId(), lodash.union(bannedForRoles(own), present).sort());
 }
 
 function setAutoBan(userId: string, banned: boolean) {
     const others = settings.store.autoBans.filter(id => id !== userId);
     settings.store.autoBans = banned ? [...others, userId] : others;
+    if (banned) settings.store.whitelist = settings.store.whitelist.filter(id => id !== userId);
     banTried.delete(userId);
     banAttempts.delete(userId);
     if (banned) unbans.delete(userId);
     else unbans.add(userId);
+    enforceBans();
+}
+
+function setWhitelisted(userId: string, whitelisted: boolean) {
+    const others = settings.store.whitelist.filter(id => id !== userId);
+    settings.store.whitelist = whitelisted ? [...others, userId] : others;
+    // Takes them off the auto-ban list too, and unbans them from the channel you're in.
+    if (whitelisted) return setAutoBan(userId, false);
+    banTried.delete(userId);
     enforceBans();
 }
 
@@ -901,10 +930,19 @@ function presetItems(server: TempVoiceServer, presets: Preset[], idPrefix: strin
     ));
 }
 
+const submenu = (items: ReactNode[]) =>
+    <Menu.MenuItem key={PATTERNS.submenu.id} id={PATTERNS.submenu.id} label={PATTERNS.submenu.label}>{items}</Menu.MenuItem>;
+
+/** Everything added to a menu goes into one TempVoiceChannels submenu, which is left out when it would be empty. */
+function addSubmenu(children: Parameters<NavContextMenuPatchCallback>[0], items: ReactNode[]) {
+    const shown = items.filter(isTruthy);
+    if (shown.length) children.push(<Menu.MenuSeparator />, submenu(shown));
+}
+
 function createMenu(server: TempVoiceServer, presets: Preset[], withCreator: boolean) {
-    const idPrefix = `vc-tempvoice-${server.name}-create`;
+    const idPrefix = `vc-tempvoice-create-${server.name}`;
     return (
-        <Menu.MenuItem id={idPrefix} label="Create channel">
+        <Menu.MenuItem key={idPrefix} id={idPrefix} label="Create Channel">
             {presetItems(server, presets, idPrefix, withCreator)}
         </Menu.MenuItem>
     );
@@ -914,15 +952,15 @@ const channelMenu: NavContextMenuPatchCallback = (children, { channel }: { chann
     const server = serverFor(channel?.guild_id);
     if (!channel || !server || !settings.store.channelCreateMenu) return;
     const presets = presetsOf(server).filter(p => p.creatorId === channel.id || ChannelStore.getChannel(p.creatorId)?.parent_id === channel.id);
-    if (isCreatorChannel(channel) || presets.length) children.push(<Menu.MenuSeparator />, createMenu(server, presets, false));
+    if (isCreatorChannel(channel) || presets.length) addSubmenu(children, [createMenu(server, presets, false)]);
 };
 
 /**
  * Right-clicking someone: copy any ID known for them. The server is the one they're in voice on, or the one the
  * menu was opened in; remembered IDs show anywhere. Reads caches only, so opening the menu stores nothing.
  */
-const userMenu: NavContextMenuPatchCallback = (children, { user, guildId }: { user?: User; guildId?: string; }) => {
-    if (!user || user.bot || user.id === UserStore.getCurrentUser().id || !settings.store.copyIdMenu) return;
+function copyIdItem(user: User, guildId: string | undefined) {
+    if (user.bot || !settings.store.copyIdMenu) return null;
     const voiceChannel = VoiceStateStore.getVoiceStateForUser(user.id)?.channelId;
     const server = serverFor(voiceChannel ? ChannelStore.getChannel(voiceChannel)?.guild_id : undefined) ?? serverFor(guildId);
 
@@ -939,12 +977,11 @@ const userMenu: NavContextMenuPatchCallback = (children, { user, guildId }: { us
         else loading = true;
     }
     for (const { id, source, lastSeen } of rememberedIds(user.id)) add(id, source, lastSeen);
-    if (!found.size && !loading) return;
+    if (!found.size && !loading) return null;
 
     const idPrefix = `vc-tempvoice-copy-id-${user.id}`;
-    children.push(
-        <Menu.MenuSeparator />,
-        <Menu.MenuItem id={idPrefix} label="Copy ID">
+    return (
+        <Menu.MenuItem key={idPrefix} id={idPrefix} label="Copy ID">
             {[...found.values()].map(({ id, source, lastSeen }) => (
                 <Menu.MenuItem
                     key={id}
@@ -958,15 +995,13 @@ const userMenu: NavContextMenuPatchCallback = (children, { user, guildId }: { us
             {loading && <Menu.MenuItem id={`${idPrefix}-loading`} label="Loading profile, open the menu again in a moment" disabled />}
         </Menu.MenuItem>
     );
-};
+}
 
-const autoBanMenu: NavContextMenuPatchCallback = (children, { user }: { user?: User; }) => {
-    if (!user || user.id === UserStore.getCurrentUser().id || !settings.store.autoBanMenu) return;
-    if (![...servers.values()].some(s => s.banUser)) return;
+function autoBanItem(user: User) {
     const banned = settings.store.autoBans.includes(user.id);
-    children.push(
-        <Menu.MenuSeparator />,
+    return (
         <Menu.MenuCheckboxItem
+            key="auto-ban"
             id="vc-tempvoice-auto-ban"
             label="Auto-Ban from My Channels"
             checked={banned}
@@ -976,11 +1011,37 @@ const autoBanMenu: NavContextMenuPatchCallback = (children, { user }: { user?: U
             }}
         />
     );
+}
+
+function whitelistItem(user: User) {
+    const whitelisted = settings.store.whitelist.includes(user.id);
+    return (
+        <Menu.MenuCheckboxItem
+            key="whitelist"
+            id="vc-tempvoice-whitelist"
+            label="Whitelist for My Channels"
+            checked={whitelisted}
+            action={() => {
+                setWhitelisted(user.id, !whitelisted);
+                showToast({ text: whitelisted ? `${user.username} is off your whitelist.` : `${user.username} is never auto-banned from your channels now, even without the required roles.` });
+            }}
+        />
+    );
+}
+
+const userMenu: NavContextMenuPatchCallback = (children, { user, guildId }: { user?: User; guildId?: string; }) => {
+    if (!user || user.id === UserStore.getCurrentUser().id) return;
+    const canBan = [...servers.values()].some(s => s.banUser);
+    addSubmenu(children, [
+        copyIdItem(user, guildId),
+        canBan && settings.store.autoBanMenu && autoBanItem(user),
+        canBan && settings.store.whitelistMenu && whitelistItem(user)
+    ]);
 };
 
 const guildMenu: NavContextMenuPatchCallback = (children, { guild }: { guild?: Guild; }) => {
     const server = serverFor(guild?.id);
-    if (server && settings.store.serverCreateMenu) children.push(<Menu.MenuSeparator />, createMenu(server, presetsOf(server), true));
+    if (server && settings.store.serverCreateMenu) addSubmenu(children, [createMenu(server, presetsOf(server), true)]);
 };
 
 function serverHeading(server: TempVoiceServer) {
@@ -1030,11 +1091,13 @@ export default definePlugin({
 
     // One section per server: its icon and name as a heading that opens its settings, then its presets to create a channel from anywhere.
     toolboxActions() {
-        return [...servers.values()].flatMap((server, index) => [
+        const items = [...servers.values()].flatMap((server, index) => [
             ...index > 0 ? [<Menu.MenuSeparator key={`${server.name}-separator`} />] : [],
             serverHeading(server),
             ...presetItems(server, presetsOf(server), `vc-tempvoice-toolbox-${server.name}`, true)
         ]);
+        const inOwnSubmenu = Object.values(plugins).filter(p => p.toolboxActions && isPluginEnabled(p.name)).length > PATTERNS.toolboxInlineMax;
+        return inOwnSubmenu || !items.length ? items : [submenu(items)];
     },
 
     start() {
@@ -1104,10 +1167,7 @@ export default definePlugin({
         [PATTERNS.contextMenus.channel]: channelMenu,
         [PATTERNS.contextMenus.guild]: guildMenu,
         [PATTERNS.contextMenus.guildHeader]: guildMenu,
-        [PATTERNS.contextMenus.user](children, props) {
-            userMenu(children, props);
-            autoBanMenu(children, props);
-        }
+        [PATTERNS.contextMenus.user]: userMenu
     },
 
     commands: [

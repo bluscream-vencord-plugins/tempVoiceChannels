@@ -52,6 +52,11 @@ export const PATTERNS = {
         user: "user-context"
     },
 
+    /** The submenu that holds everything these plugins add to a menu. */
+    submenu: { id: "vc-tempvoice", label: "TempVoiceChannels" },
+    /** With more plugins than this in it, the toolbox gives each its own submenu. */
+    toolboxInlineMax: 5,
+
     /** Discord interaction type for using a button or select on a bot's message. */
     componentInteraction: 3,
     /** Discord interaction type for submitting a bot's form. */
