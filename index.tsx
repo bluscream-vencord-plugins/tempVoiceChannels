@@ -87,6 +87,13 @@ const settings = definePluginSettings({
         default: true,
         onChange: () => enforceBans()
     },
+    banDelay: {
+        type: OptionType.SLIDER,
+        description: "Seconds to wait before an automatic ban, give or take up to one second at random. 0 bans right away.",
+        default: 2,
+        markers: [0, 1, 2, 3, 4, 5, 10],
+        stickToMarkers: false
+    },
     autoBanMenu: {
         type: OptionType.BOOLEAN,
         description: "Show \"Auto-Ban from My Channels\" when right-clicking someone, on any server.",
@@ -652,10 +659,18 @@ let banning = false;
 const banTried = new Set<string>();
 /** How often each person was tried while you're in this channel, across their rejoins. */
 const banAttempts = new Map<string, number>();
+/** People you just put on the auto-ban list yourself, who are banned without the delay. */
+const banNow = new Set<string>();
 /** People just taken off the auto-ban list, to unban if they turn out to be banned from your channel. */
 const unbans = new Set<string>();
 /** People who got the required roles or were whitelisted, and were already tried to unban in the channel you're in. */
 const roleUnbanTried = new Set<string>();
+
+/** The configured wait before a ban in milliseconds, up to one second shorter or longer. */
+function randomBanDelay() {
+    const { banDelay } = settings.store;
+    return banDelay && Math.max(0, banDelay - 1 + Math.random() * 2) * 1000;
+}
 
 const userName = (userId: string) => UserStore.getUser(userId)?.username ?? userId;
 
@@ -740,7 +755,10 @@ export async function enforceBans() {
                 rememberRoleBan(channelId, userId);
                 roleUnbanTried.delete(userId);
             }
+            const delay = banNow.delete(userId) ? 0 : randomBanDelay();
             await runFlow(server, channelId, async api => {
+                // banUser pauses before its first click, which stops here if they're allowed in by then or you left.
+                await sleep(delay);
                 if (await server.banUser?.(api, channelId, userId))
                     showToast({ text: `Banned ${userName(userId)} from your channel${forRoles ? ", they don't have the required roles" : ""}.`, variant: "success" });
                 else if (attempt >= PATTERNS.maxBanAttempts)
@@ -752,6 +770,7 @@ export async function enforceBans() {
         banning = false;
         // Whoever is left isn't banned, and shouldn't be unbanned if you ban them yourself later.
         unbans.clear();
+        banNow.clear();
         watchRoleBans();
     }
 }
@@ -770,8 +789,13 @@ function setAutoBan(userId: string, banned: boolean) {
     if (banned) settings.store.whitelist = settings.store.whitelist.filter(id => id !== userId);
     banTried.delete(userId);
     banAttempts.delete(userId);
-    if (banned) unbans.delete(userId);
-    else unbans.add(userId);
+    if (banned) {
+        unbans.delete(userId);
+        banNow.add(userId);
+    } else {
+        unbans.add(userId);
+        banNow.delete(userId);
+    }
     enforceBans();
 }
 
