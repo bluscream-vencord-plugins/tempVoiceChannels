@@ -25,7 +25,6 @@ import { findByCodeLazy } from "@webpack";
 import { Alerts, AuthenticationStore, ChannelActions, ChannelRouter, ChannelStore, ComponentDispatch, Constants, FluxDispatcher, GuildMemberStore, GuildStore, IconUtils, lodash, Menu, MessageActions, MessageStore, moment, RestAPI, SelectedChannelStore, showToast, SnowflakeUtils, UserStore, UserUtils, useState, VoiceStateStore } from "@webpack/common";
 import type { ReactNode } from "react";
 
-import { forgetLogEntry, loadChatLog, logToChat, restoreChatLog } from "./chatLog";
 import { Component, describeComponents, findComponent, findUserPicker, getText, walkComponents } from "./components";
 import { clearRememberedIds, loadRememberedIds, rememberedCount, rememberedIds } from "./idStore";
 import { banReason, JoinFacts, openJoinTest } from "./joinTest";
@@ -343,6 +342,11 @@ const scanQueue = new Map<string, Promise<void>>();
 
 const myVoiceChannel = () => SelectedChannelStore.getVoiceChannelId() ?? null;
 const showError = (text: string) => showToast({ text, variant: "critical" });
+
+/** Writes a line into a voice channel's chat that only you can see. EphemeralMessageLogger keeps it when that chat isn't loaded. Mentions don't ping. */
+function logToChat(channelId: string, content: string) {
+    if (settings.store.logToChat) sendBotMessage(channelId, { content, author: { username: PATTERNS.submenu.label } });
+}
 
 function openChat(channelId: string) {
     if (settings.store.openChat && SelectedChannelStore.getChannelId() !== channelId)
@@ -1183,6 +1187,7 @@ export default definePlugin({
         { name: "Claude Opus 5.5", id: 0n },
         { name: "Claude Fable 5.2", id: 0n }
     ],
+    dependencies: ["EphemeralMessageLogger"],
     settings,
 
     patches: [
@@ -1210,7 +1215,6 @@ export default definePlugin({
         // Without this, being in voice when the plugin starts would look like a fresh join.
         lastVoiceChannel = myVoiceChannel();
         loadRememberedIds(() => settings.store.rememberIds);
-        loadChatLog(() => settings.store.logToChat);
         Promise.all([DataStore.get<string[]>(PATTERNS.ownChannelsKey), loadRoleBans()])
             .then(([ids]) => {
                 ids?.forEach(id => ownChannels.add(id));
@@ -1357,14 +1361,6 @@ export default definePlugin({
         CONNECTION_OPEN() {
             watchMembers("", []);
             watchRoleBans();
-        },
-
-        LOAD_MESSAGES_SUCCESS({ channelId, isBefore, isAfter, hasMoreAfter }: { channelId: string; isBefore?: boolean; isAfter?: boolean; hasMoreAfter?: boolean; }) {
-            if (!isBefore && !isAfter && !hasMoreAfter) restoreChatLog(channelId);
-        },
-
-        MESSAGE_DELETE({ channelId, id }: { channelId: string; id: string; }) {
-            forgetLogEntry(channelId, id);
         },
 
         // A new friend may be excluded from the required roles.

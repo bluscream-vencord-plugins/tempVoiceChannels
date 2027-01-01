@@ -81,9 +81,6 @@ export const PATTERNS = {
     maxOwnChannels: 20,
     /** Where the people banned for missing roles are stored, by channel. */
     roleBansKey: "TempVoiceChannels_roleBans",
-    /** Where the log shown in the channels' chats is stored, and how many lines of it per channel. */
-    chatLogKey: "TempVoiceChannels_chatLog",
-    maxLogEntries: 50,
     /** Discord's "not found" status, e.g. for a user ID that doesn't exist. */
     notFoundStatus: 404,
 
