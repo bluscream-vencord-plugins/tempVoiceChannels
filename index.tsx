@@ -741,11 +741,14 @@ function joinFacts(server: TempVoiceServer, userId: string, channel?: Channel): 
 
 const shouldBan = (server: TempVoiceServer, userId: string) => banReason(joinFacts(server, userId), userId).ok === false;
 
-/** What was last logged about each person in your channel, so it's only logged again when it changes. */
+/** What was last logged about each person in your channel, so it's only logged again when it changes or they rejoin. */
 const decisions = new Map<string, string>();
+let decisionsChannel: string | null = null;
 
 /** Logs why everyone in your channel may stay. Bans are logged when they start. */
 function logDecisions(server: TempVoiceServer, channelId: string) {
+    if (decisionsChannel !== channelId) decisions.clear();
+    decisionsChannel = channelId;
     const me = UserStore.getCurrentUser().id;
     for (const userId of Object.keys(VoiceStateStore.getVoiceStatesForChannel(channelId))) {
         if (userId === me) continue;
@@ -997,10 +1000,7 @@ function onOthersJoined(voiceStates: VoiceStateChange[]) {
     const me = UserStore.getCurrentUser().id;
     const joined = voiceStates.filter(s => s.userId !== me && s.channelId === mine && s.oldChannelId !== mine).map(s => s.userId);
     if (!joined.length) return;
-    joined.forEach(id => {
-        banTried.delete(id);
-        decisions.delete(id);
-    });
+    joined.forEach(id => banTried.delete(id));
     enforceBans();
     const server = managedServer(mine);
     if (server) scanFor(server, mine, joined, false);
@@ -1337,12 +1337,14 @@ export default definePlugin({
         VOICE_STATE_UPDATES({ voiceStates }: { voiceStates: VoiceStateChange[]; }) {
             const current = myVoiceChannel();
             const previous = lastVoiceChannel;
+            // Not when they join: at startup everyone already there shows up as joining.
+            for (const { userId, channelId } of voiceStates) if (channelId !== decisionsChannel) decisions.delete(userId);
+            if (current !== decisionsChannel) decisionsChannel = null;
             if (current === previous) return onOthersJoined(voiceStates);
             lastVoiceChannel = current;
             banTried.clear();
             banAttempts.clear();
             roleUnbanTried.clear();
-            decisions.clear();
             watchRoleBans();
             if (previous) {
                 forgetScanned(previous);
