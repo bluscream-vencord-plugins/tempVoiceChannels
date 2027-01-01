@@ -55,21 +55,27 @@ function canModerate(guildId: string, userId: string, roles: string[]) {
         || GuildRoleStore.getManyRoles(guildId, roles).some(role => (role.permissions & moderation) !== 0n);
 }
 
-/** Whether someone has the roles you require or is excluded from that. Undefined when Discord hasn't told us their roles. */
-export function meetsRequirement(guildId: string, required: RequiredRoles, userId: string) {
+/** Whether someone has the roles you require or is excluded from that, and why. `met` is undefined when Discord hasn't told us their roles. */
+export function checkRequirement(guildId: string, required: RequiredRoles, userId: string): { met: boolean | undefined; why: string; } {
     const { ids, any, excludedRoles } = required;
     // Nobody can have a role that was deleted from the server, so it doesn't count.
     const needed = ids.filter(id => GuildRoleStore.getRole(guildId, id));
-    if (!needed.length) return true;
-    if (required.excludeFriends && RelationshipStore.isFriend(userId)) return true;
-    if (required.excludeDms && ChannelStore.getDMFromUserId(userId)) return true;
+    if (!needed.length) return { met: true, why: "You don't require any roles." };
+    if (required.excludeFriends && RelationshipStore.isFriend(userId)) return { met: true, why: "They're your friend, and friends are excluded from the required roles." };
+    if (required.excludeDms && ChannelStore.getDMFromUserId(userId)) return { met: true, why: "You have a DM with them, which excludes them from the required roles." };
     const member = GuildMemberStore.getMember(guildId, userId);
-    if (!member) return undefined;
+    if (!member) return { met: undefined, why: "Discord hasn't said which roles they have. They may not be on the server." };
     const { roles } = member;
-    const has = (id: string) => roles.includes(id);
-    if (excludedRoles.some(has) || (required.excludeBoosters && member.premiumSince)) return true;
-    if (required.excludeModerators && canModerate(guildId, userId, roles)) return true;
-    return any ? needed.some(has) : needed.every(has);
+    const names = (ids: string[]) => ids.map(id => GuildRoleStore.getRole(guildId, id)?.name ?? id).join(", ");
+    const excluded = excludedRoles.filter(id => roles.includes(id));
+    if (excluded.length) return { met: true, why: `Their roles exclude them from the required ones: ${names(excluded)}.` };
+    if (required.excludeBoosters && member.premiumSince) return { met: true, why: "They boost the server, and boosters are excluded from the required roles." };
+    if (required.excludeModerators && canModerate(guildId, userId, roles)) return { met: true, why: "They're a moderator, and moderators are excluded from the required roles." };
+
+    const held = needed.filter(id => roles.includes(id));
+    const missing = lodash.difference(needed, held);
+    if (any ? held.length : !missing.length) return { met: true, why: `They have the roles you require: ${names(held)}.` };
+    return { met: false, why: any ? `They have none of the roles you require: ${names(missing)}.` : `They're missing roles you require: ${names(missing)}.` };
 }
 
 /** People banned for missing roles, by channel. Stored, so they can still be unbanned after a restart. */

@@ -27,10 +27,11 @@ import type { ReactNode } from "react";
 
 import { Component, describeComponents, findComponent, findUserPicker, getText, walkComponents } from "./components";
 import { clearRememberedIds, loadRememberedIds, rememberedCount, rememberedIds } from "./idStore";
+import { openJoinTest } from "./joinTest";
 import { PATTERNS } from "./patterns";
 import { creatorLabel, getCreators, isCreatorChannel, Preset, presetTitle, withDefaults } from "./presets";
 import { cachedIds, forgetScanned, IdKind, PROFILE_SOURCE, scanProfiles } from "./profileScanner";
-import { forgetRoleBan, loadRoleBans, meetsRequirement, rememberRoleBan, RequiredRoles, roleBansIn, watchMembers } from "./requiredRoles";
+import { checkRequirement, forgetRoleBan, loadRoleBans, rememberRoleBan, RequiredRoles, roleBansIn, watchMembers } from "./requiredRoles";
 
 const logger = new Logger("TempVoiceChannels");
 
@@ -107,6 +108,11 @@ const settings = definePluginSettings({
     whitelistMenu: {
         type: OptionType.BOOLEAN,
         description: "Show \"Whitelist for My Channels\" when right-clicking someone, on any server.",
+        default: true
+    },
+    testJoinMenu: {
+        type: OptionType.BOOLEAN,
+        description: "Show \"Test Join\" when right-clicking someone, which tells you whether they can join your channel and why.",
         default: true
     },
     whitelist: {
@@ -697,7 +703,7 @@ function bannedFromMine(userId: string) {
 
 /** Whether someone is whitelisted, excluded or has the roles you require. Undefined when Discord hasn't told us their roles. */
 const isAllowed = (server: TempVoiceServer, userId: string) =>
-    settings.store.whitelist.includes(userId) || !server.requiredRoles || meetsRequirement(server.guildId(), server.requiredRoles(), userId);
+    settings.store.whitelist.includes(userId) || !server.requiredRoles || checkRequirement(server.guildId(), server.requiredRoles(), userId).met;
 
 const shouldBan = (server: TempVoiceServer, userId: string) => settings.store.autoBans.includes(userId)
     || (isAllowed(server, userId) === false && !UserStore.getUser(userId)?.bot);
@@ -1053,13 +1059,29 @@ function whitelistItem(user: User) {
     );
 }
 
+function testJoinItem(user: User, server: TempVoiceServer) {
+    const getFacts = () => {
+        const own = myOwnChannel();
+        const { autoBan, autoBans, whitelist } = settings.store;
+        return {
+            server: own?.server ?? server,
+            channel: own?.channel,
+            autoBan,
+            listed: autoBans.includes(user.id),
+            whitelisted: whitelist.includes(user.id)
+        };
+    };
+    return <Menu.MenuItem key="test-join" id="vc-tempvoice-test-join" label="Test Join" action={() => openJoinTest(user, getFacts)} />;
+}
+
 const userMenu: NavContextMenuPatchCallback = (children, { user, guildId }: { user?: User; guildId?: string; }) => {
     if (!user || user.id === UserStore.getCurrentUser().id) return;
-    const canBan = [...servers.values()].some(s => s.banUser);
+    const canBan = [serverFor(guildId), ...servers.values()].find(s => s?.banUser);
     addSubmenu(children, [
         copyIdItem(user, guildId),
         canBan && settings.store.autoBanMenu && autoBanItem(user),
-        canBan && settings.store.whitelistMenu && whitelistItem(user)
+        canBan && settings.store.whitelistMenu && whitelistItem(user),
+        canBan && settings.store.testJoinMenu && testJoinItem(user, canBan)
     ]);
 };
 

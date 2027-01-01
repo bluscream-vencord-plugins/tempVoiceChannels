@@ -131,6 +131,8 @@ export const PATTERNS = {
     webpack: {
         /** Discord's function that sends a message component click (button, select) to a bot. */
         executeComponent: ["unarchiveThreadIfNecessary", "MESSAGE_COMPONENT"],
+        /** Discord's function that works out anyone's permissions in a channel. */
+        computePermissions: [".getCurrentUser()", ".computeLurkerPermissionsAllowList()"],
         /** The module that opens a bot's form when the bot answers a click with one. */
         modalManagerFind: '"interaction_iframe_modal"',
         modalCreateHandler: /INTERACTION_MODAL_CREATE:(\i)=>\{/
