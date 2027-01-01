@@ -12,7 +12,7 @@ import { Heading } from "@components/Heading";
 import { Paragraph } from "@components/Paragraph";
 import { Logger } from "@utils/Logger";
 import { OptionType } from "@utils/types";
-import { FluxDispatcher, GuildMemberStore, GuildRoleStore, lodash, SearchableSelect, useState, useStateFromStores } from "@webpack/common";
+import { ChannelStore, FluxDispatcher, GuildMemberStore, GuildRoleStore, GuildStore, lodash, PermissionsBits, RelationshipStore, SearchableSelect, useState, useStateFromStores } from "@webpack/common";
 
 import { PATTERNS } from "./patterns";
 
@@ -23,16 +23,52 @@ export interface RequiredRoles {
     ids: string[];
     /** One of the roles is enough, instead of all of them. */
     any: boolean;
+    /** Having one of these roles excludes someone from the requirement. */
+    excludedRoles: string[];
+    excludeFriends: boolean;
+    excludeModerators: boolean;
+    excludeDms: boolean;
+    excludeBoosters: boolean;
 }
 
-/** Whether someone has the roles you require. Undefined when Discord hasn't told us their roles. */
-export function hasRequiredRoles(guildId: string, { ids, any }: RequiredRoles, userId: string) {
+const DEFAULTS: RequiredRoles = {
+    ids: [],
+    any: false,
+    excludedRoles: [],
+    excludeFriends: true,
+    excludeModerators: true,
+    excludeDms: false,
+    excludeBoosters: false
+};
+
+const EXCLUSIONS = [
+    { key: "excludeFriends", title: "Exclude friends" },
+    { key: "excludeModerators", title: "Exclude moderators", description: "The server's owner and anyone who can manage roles or messages, or time out, move, kick or ban people." },
+    { key: "excludeDms", title: "Exclude people you have a DM with" },
+    { key: "excludeBoosters", title: "Exclude server boosters" }
+] as const;
+
+function canModerate(guildId: string, userId: string, roles: string[]) {
+    const { ADMINISTRATOR, MANAGE_ROLES, MANAGE_MESSAGES, MODERATE_MEMBERS, MOVE_MEMBERS, KICK_MEMBERS, BAN_MEMBERS } = PermissionsBits;
+    const moderation = ADMINISTRATOR | MANAGE_ROLES | MANAGE_MESSAGES | MODERATE_MEMBERS | MOVE_MEMBERS | KICK_MEMBERS | BAN_MEMBERS;
+    return GuildStore.getGuild(guildId)?.ownerId === userId
+        || GuildRoleStore.getManyRoles(guildId, roles).some(role => (role.permissions & moderation) !== 0n);
+}
+
+/** Whether someone has the roles you require or is excluded from that. Undefined when Discord hasn't told us their roles. */
+export function meetsRequirement(guildId: string, required: RequiredRoles, userId: string) {
+    const { ids, any, excludedRoles } = required;
     // Nobody can have a role that was deleted from the server, so it doesn't count.
     const needed = ids.filter(id => GuildRoleStore.getRole(guildId, id));
     if (!needed.length) return true;
-    const roles = GuildMemberStore.getMember(guildId, userId)?.roles;
-    if (!roles) return undefined;
+    if (required.excludeFriends && RelationshipStore.isFriend(userId)) return true;
+    if (required.excludeDms && ChannelStore.getDMFromUserId(userId)) return true;
+    const member = GuildMemberStore.getMember(guildId, userId);
+    if (!member) return undefined;
+    const { roles } = member;
     const has = (id: string) => roles.includes(id);
+    if (excludedRoles.some(has) || (required.excludeBoosters && member.premiumSince)) return true;
+    if (required.excludeModerators && canModerate(guildId, userId, roles)) return true;
     return any ? needed.some(has) : needed.every(has);
 }
 
@@ -93,10 +129,9 @@ interface EditorOptions {
 /** The role settings for a server whose plugin can ban and unban. Spread into definePluginSettings. */
 export function requiredRolesSettings({ guildId, useRoles, saveRoles }: EditorOptions) {
     function RequiredRolesEditor() {
-        const { ids, any } = useRoles();
-        const saved = { ids: [...ids], any };
+        const saved = lodash.cloneDeep(useRoles());
         // Saved with a button, so nobody gets banned halfway through picking roles.
-        const [draft, setDraft] = useState<RequiredRoles>(saved);
+        const [draft, setDraft] = useState(saved);
         const options = useStateFromStores([GuildRoleStore], () => GuildRoleStore.getSortedRoles(guildId())
             .filter(role => role.id !== guildId() && !role.tags?.bot_id)
             .map(role => ({ label: role.name, value: role.id })), [], lodash.isEqual);
@@ -106,8 +141,8 @@ export function requiredRolesSettings({ guildId, useRoles, saveRoles }: EditorOp
                 <Heading>Required Roles</Heading>
                 <Flex flexDirection="column" gap="0.5em">
                     <Paragraph>
-                        People without these roles, friends included, are banned from voice channels you own while you're in them. They're
-                        unbanned once they get the roles. Bots are left alone. Needs auto-ban turned on in the TempVoiceChannels settings.
+                        People without these roles are banned from voice channels you own while you're in them, and unbanned once they get
+                        the roles. Bots and people on your whitelist are left alone. Needs auto-ban turned on in the TempVoiceChannels settings.
                     </Paragraph>
                     <SearchableSelect
                         placeholder="No roles required"
@@ -125,6 +160,20 @@ export function requiredRolesSettings({ guildId, useRoles, saveRoles }: EditorOp
                         onChange={any => setDraft({ ...draft, any })}
                         hideBorder
                     />
+                    <Heading tag="h5">Exclusions</Heading>
+                    <Paragraph>These people don't need the roles. Your auto-ban list still applies to them.</Paragraph>
+                    <SearchableSelect
+                        placeholder="No excluded roles"
+                        options={options}
+                        value={draft.excludedRoles}
+                        onChange={(excludedRoles: string[]) => setDraft({ ...draft, excludedRoles })}
+                        closeOnSelect={false}
+                        multi
+                        clearable
+                    />
+                    {EXCLUSIONS.map(({ key, ...text }) => (
+                        <FormSwitch key={key} {...text} value={draft[key]} onChange={value => setDraft({ ...draft, [key]: value })} hideBorder />
+                    ))}
                     <Button disabled={lodash.isEqual(draft, saved)} onClick={() => saveRoles(draft)}>Save Required Roles</Button>
                 </Flex>
             </section>
@@ -138,8 +187,8 @@ export function requiredRolesSettings({ guildId, useRoles, saveRoles }: EditorOp
         },
         requiredRoles: {
             type: OptionType.CUSTOM as const,
-            description: "Roles people need in your channels.",
-            default: { ids: [], any: false } as RequiredRoles
+            description: "Roles people need in your channels, and who is excluded.",
+            default: DEFAULTS
         }
     };
 }

@@ -30,7 +30,7 @@ import { clearRememberedIds, loadRememberedIds, rememberedCount, rememberedIds }
 import { PATTERNS } from "./patterns";
 import { creatorLabel, getCreators, isCreatorChannel, Preset, presetTitle, withDefaults } from "./presets";
 import { cachedIds, forgetScanned, IdKind, PROFILE_SOURCE, scanProfiles } from "./profileScanner";
-import { forgetRoleBan, hasRequiredRoles, loadRoleBans, rememberRoleBan, RequiredRoles, roleBansIn, watchMembers } from "./requiredRoles";
+import { forgetRoleBan, loadRoleBans, meetsRequirement, rememberRoleBan, RequiredRoles, roleBansIn, watchMembers } from "./requiredRoles";
 
 const logger = new Logger("TempVoiceChannels");
 
@@ -680,9 +680,9 @@ function bannedFromMine(userId: string) {
     return !!own?.server.unbanUser && !!own.server.isBanned?.(own.channel.id, userId);
 }
 
-/** Whether someone is whitelisted or has the roles you require. Undefined when Discord hasn't told us their roles. */
+/** Whether someone is whitelisted, excluded or has the roles you require. Undefined when Discord hasn't told us their roles. */
 const isAllowed = (server: TempVoiceServer, userId: string) =>
-    settings.store.whitelist.includes(userId) || !server.requiredRoles || hasRequiredRoles(server.guildId(), server.requiredRoles(), userId);
+    settings.store.whitelist.includes(userId) || !server.requiredRoles || meetsRequirement(server.guildId(), server.requiredRoles(), userId);
 
 const shouldBan = (server: TempVoiceServer, userId: string) => settings.store.autoBans.includes(userId)
     || (isAllowed(server, userId) === false && !UserStore.getUser(userId)?.bot);
@@ -1248,6 +1248,11 @@ export default definePlugin({
         CONNECTION_OPEN() {
             watchMembers("", []);
             watchRoleBans();
+        },
+
+        // A new friend may be excluded from the required roles.
+        RELATIONSHIP_ADD() {
+            enforceBans();
         },
 
         // The channel may just have been transferred to you.
