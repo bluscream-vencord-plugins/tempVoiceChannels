@@ -74,6 +74,8 @@ export const PATTERNS = {
     /** Where the channels the bot said you created are stored, and how many. */
     ownChannelsKey: "TempVoiceChannels_ownChannels",
     maxOwnChannels: 20,
+    /** Where the people banned for missing roles are stored, by channel. */
+    roleBansKey: "TempVoiceChannels_roleBans",
     /** Discord's "not found" status, e.g. for a user ID that doesn't exist. */
     notFoundStatus: 404,
 
@@ -113,6 +115,10 @@ export const PATTERNS = {
         botReplied: ["MESSAGE_CREATE", "MESSAGE_UPDATE"] satisfies FluxEvents[],
         messageArrived: ["MESSAGE_CREATE", "LOAD_MESSAGES_SUCCESS"] satisfies FluxEvents[],
         channelUpdated: ["CHANNEL_UPDATES"] satisfies FluxEvents[],
+        /** Starts and stops Discord sending changes of certain members, and asks for their current data once. */
+        watchMembers: "GUILD_SUBSCRIPTIONS_MEMBERS_ADD" satisfies FluxEvents,
+        unwatchMembers: "GUILD_SUBSCRIPTIONS_MEMBERS_REMOVE" satisfies FluxEvents,
+        requestMembers: "GUILD_MEMBERS_REQUEST" satisfies FluxEvents,
         /** ComponentDispatch event that scrolls the open chat to the newest message. */
         scrollToPresent: "SCROLLTO_PRESENT"
     },

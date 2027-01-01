@@ -21,13 +21,14 @@ import { humanFriendlyJoin } from "@utils/text";
 import definePlugin, { OptionType } from "@utils/types";
 import type { Channel, FluxEvents, Guild, Message, User } from "@vencord/discord-types";
 import { findByCodeLazy } from "@webpack";
-import { Alerts, AuthenticationStore, ChannelActions, ChannelRouter, ChannelStore, ComponentDispatch, Constants, FluxDispatcher, GuildStore, IconUtils, Menu, MessageActions, MessageStore, moment, RestAPI, SelectedChannelStore, showToast, SnowflakeUtils, UserStore, UserUtils, useState, VoiceStateStore } from "@webpack/common";
+import { Alerts, AuthenticationStore, ChannelActions, ChannelRouter, ChannelStore, ComponentDispatch, Constants, FluxDispatcher, GuildMemberStore, GuildStore, IconUtils, Menu, MessageActions, MessageStore, moment, RestAPI, SelectedChannelStore, showToast, SnowflakeUtils, UserStore, UserUtils, useState, VoiceStateStore } from "@webpack/common";
 
 import { Component, describeComponents, findComponent, findUserPicker, getText, walkComponents } from "./components";
 import { clearRememberedIds, loadRememberedIds, rememberedCount, rememberedIds } from "./idStore";
 import { PATTERNS } from "./patterns";
 import { creatorLabel, getCreators, isCreatorChannel, Preset, presetTitle, withDefaults } from "./presets";
 import { cachedIds, forgetScanned, IdKind, PROFILE_SOURCE, scanProfiles } from "./profileScanner";
+import { forgetRoleBan, hasRequiredRoles, loadRoleBans, rememberRoleBan, RequiredRoles, roleBansIn, watchMembers } from "./requiredRoles";
 
 const logger = new Logger("TempVoiceChannels");
 
@@ -80,7 +81,7 @@ const settings = definePluginSettings({
     },
     autoBan: {
         type: OptionType.BOOLEAN,
-        description: "When someone on your auto-ban list is in a voice channel you own while you're in it too, ban them through the server's bot in the background. Only works on servers whose plugin supports it.",
+        description: "When someone on your auto-ban list, or without the roles you require, is in a voice channel you own while you're in it too, ban them through the server's bot in the background. Only works on servers whose plugin supports it.",
         default: true,
         onChange: () => enforceBans()
     },
@@ -164,6 +165,8 @@ export interface TempVoiceServer {
     banUser?(api: TempVoiceApi, channelId: string, userId: string): Promise<boolean>;
     /** Lifts a ban from your channel through the bot. Needs isBanned. Resolves like banUser. */
     unbanUser?(api: TempVoiceApi, channelId: string, userId: string): Promise<boolean>;
+    /** Roles people need in your channels, or they're banned until they have them. Needs banUser and unbanUser. */
+    requiredRoles?(): RequiredRoles;
 }
 
 /** A bot message whose buttons can be clicked: its panel, or a reply to an earlier click. */
@@ -639,6 +642,8 @@ const banTried = new Set<string>();
 const banAttempts = new Map<string, number>();
 /** People just taken off the auto-ban list, to unban if they turn out to be banned from your channel. */
 const unbans = new Set<string>();
+/** People who got the required roles and were already tried to unban in the channel you're in. */
+const roleUnbanTried = new Set<string>();
 
 const userName = (userId: string) => UserStore.getUser(userId)?.username ?? userId;
 
@@ -663,53 +668,81 @@ function bannedFromMine(userId: string) {
     return !!own?.server.unbanUser && !!own.server.isBanned?.(own.channel.id, userId);
 }
 
-/** The next person to unban from the channel you own and are in, or on the auto-ban list and in it. */
+const hasRoles = (server: TempVoiceServer, userId: string) =>
+    server.requiredRoles ? hasRequiredRoles(server.guildId(), server.requiredRoles(), userId) : true;
+
+const shouldBan = (server: TempVoiceServer, userId: string) => settings.store.autoBans.includes(userId)
+    || (hasRoles(server, userId) === false && !UserStore.getUser(userId)?.bot);
+
+/** People still banned from your channel only because they were missing roles. */
+function bannedForRoles({ server, channel }: { server: TempVoiceServer; channel: Channel; }) {
+    return roleBansIn(channel.id).filter(id => server.isBanned?.(channel.id, id) && !settings.store.autoBans.includes(id));
+}
+
+/** The next person to unban from the channel you own and are in, or to ban from it. */
 function nextBan() {
     const own = myOwnChannel();
     // Preset and leave flows use the same panel and forms, so bans wait for them.
     if (!own || settingUp === own.channel.id || hold) return null;
     const { server, channel } = own;
-    const unban = [...unbans].find(bannedFromMine);
+    const unban = [...unbans].find(bannedFromMine)
+        ?? bannedForRoles(own).find(id => !roleUnbanTried.has(id) && hasRoles(server, id));
     if (unban) return { server, channelId: channel.id, userId: unban, unban: true };
     if (!settings.store.autoBan || !server.banUser) return null;
-    const present = VoiceStateStore.getVoiceStatesForChannel(channel.id);
-    const userId = settings.store.autoBans.find(id => id in present && !banTried.has(id)
-        && (banAttempts.get(id) ?? 0) < PATTERNS.maxBanAttempts && !server.isBanned?.(channel.id, id));
+    const me = UserStore.getCurrentUser().id;
+    const userId = Object.keys(VoiceStateStore.getVoiceStatesForChannel(channel.id)).find(id => id !== me && !banTried.has(id)
+        && (banAttempts.get(id) ?? 0) < PATTERNS.maxBanAttempts && !server.isBanned?.(channel.id, id) && shouldBan(server, id));
     return userId ? { server, channelId: channel.id, userId, unban: false } : null;
 }
 
-/** Bans everyone on the auto-ban list from your channel and unbans who was taken off it, one at a time, without opening its chat. */
-async function enforceBans() {
+/** Bans everyone on the auto-ban list or without the required roles from your channel and unbans who no longer belongs there, one at a time, without opening its chat. */
+export async function enforceBans() {
     if (banning) return;
     banning = true;
     try {
         for (let next = nextBan(); next; next = nextBan()) {
             const { server, channelId, userId, unban } = next;
             if (unban) {
-                unbans.delete(userId);
+                const offList = unbans.delete(userId);
+                if (!offList) roleUnbanTried.add(userId);
                 await runFlow(server, channelId, async api => {
-                    if (await server.unbanUser?.(api, channelId, userId))
-                        showToast({ text: `Unbanned ${userName(userId)} from your channel.`, variant: "success" });
-                }, () => !hold && !settings.store.autoBans.includes(userId));
+                    if (!await server.unbanUser?.(api, channelId, userId)) return;
+                    forgetRoleBan(channelId, userId);
+                    showToast({ text: `Unbanned ${userName(userId)} from your channel${offList ? "" : ", they have the required roles now"}.`, variant: "success" });
+                }, () => !hold && !settings.store.autoBans.includes(userId) && (offList || !!hasRoles(server, userId)));
                 await sleep(PATTERNS.banGapMs);
                 continue;
             }
             const attempt = (banAttempts.get(userId) ?? 0) + 1;
             banTried.add(userId);
             banAttempts.set(userId, attempt);
+            const forRoles = !settings.store.autoBans.includes(userId);
+            if (forRoles) {
+                // Before the ban, so it's remembered even if you leave while the bot is still applying it.
+                rememberRoleBan(channelId, userId);
+                roleUnbanTried.delete(userId);
+            }
             await runFlow(server, channelId, async api => {
                 if (await server.banUser?.(api, channelId, userId))
-                    showToast({ text: `Banned ${userName(userId)} from your channel.`, variant: "success" });
+                    showToast({ text: `Banned ${userName(userId)} from your channel${forRoles ? ", they don't have the required roles" : ""}.`, variant: "success" });
                 else if (attempt >= PATTERNS.maxBanAttempts)
                     fail(`Banning ${userName(userId)} failed ${attempt} times, so it won't be tried again until you rejoin a channel.`);
-            }, () => !hold && settings.store.autoBan && settings.store.autoBans.includes(userId));
+            }, () => !hold && settings.store.autoBan && shouldBan(server, userId));
             await sleep(PATTERNS.banGapMs);
         }
     } finally {
         banning = false;
         // Whoever is left isn't banned, and shouldn't be unbanned if you ban them yourself later.
         unbans.clear();
+        watchRoleBans();
     }
+}
+
+/** Keeps Discord telling us when someone banned for missing roles gets them, while you're in the channel they're banned from. */
+function watchRoleBans() {
+    const own = myOwnChannel();
+    if (own) watchMembers(own.server.guildId(), bannedForRoles(own));
+    else watchMembers("", []);
 }
 
 function setAutoBan(userId: string, banned: boolean) {
@@ -1008,13 +1041,15 @@ export default definePlugin({
         // Without this, being in voice when the plugin starts would look like a fresh join.
         lastVoiceChannel = myVoiceChannel();
         loadRememberedIds(() => settings.store.rememberIds);
-        DataStore.get<string[]>(PATTERNS.ownChannelsKey)
-            .then(ids => {
+        Promise.all([DataStore.get<string[]>(PATTERNS.ownChannelsKey), loadRoleBans()])
+            .then(([ids]) => {
                 ids?.forEach(id => ownChannels.add(id));
                 enforceBans();
             })
             .catch(err => logger.error("Couldn't load your own channels", err));
         FluxDispatcher.addInterceptor(interceptLeave);
+        // Covers every way Discord learns about someone's roles.
+        GuildMemberStore.addChangeListener(enforceBans);
     },
 
     stop() {
@@ -1025,9 +1060,12 @@ export default definePlugin({
             releaseHold(held);
             held.cancelled = true;
         }
+        GuildMemberStore.removeChangeListener(enforceBans);
+        watchMembers("", []);
         ownChannels.clear();
         banTried.clear();
         banAttempts.clear();
+        roleUnbanTried.clear();
         clearRequest();
         pendingModal?.resolve("timeout");
         pendingModal = null;
@@ -1131,6 +1169,8 @@ export default definePlugin({
             lastVoiceChannel = current;
             banTried.clear();
             banAttempts.clear();
+            roleUnbanTried.clear();
+            watchRoleBans();
             if (previous) {
                 forgetScanned(previous);
                 scanQueue.delete(previous);
@@ -1142,6 +1182,12 @@ export default definePlugin({
                 return onCreated(server, previous, current);
             enforceBans();
             return runFlow(server, current, api => joinFlow(server, api, current, true));
+        },
+
+        // Role changes may have been missed while disconnected, so this asks for the roles again.
+        CONNECTION_OPEN() {
+            watchMembers("", []);
+            watchRoleBans();
         },
 
         // The channel may just have been transferred to you.
