@@ -25,9 +25,10 @@ import { findByCodeLazy } from "@webpack";
 import { Alerts, AuthenticationStore, ChannelActions, ChannelRouter, ChannelStore, ComponentDispatch, Constants, FluxDispatcher, GuildMemberStore, GuildStore, IconUtils, lodash, Menu, MessageActions, MessageStore, moment, RestAPI, SelectedChannelStore, showToast, SnowflakeUtils, UserStore, UserUtils, useState, VoiceStateStore } from "@webpack/common";
 import type { ReactNode } from "react";
 
+import { forgetLogEntry, loadChatLog, logToChat, restoreChatLog } from "./chatLog";
 import { Component, describeComponents, findComponent, findUserPicker, getText, walkComponents } from "./components";
 import { clearRememberedIds, loadRememberedIds, rememberedCount, rememberedIds } from "./idStore";
-import { openJoinTest } from "./joinTest";
+import { banReason, JoinFacts, openJoinTest } from "./joinTest";
 import { PATTERNS } from "./patterns";
 import { creatorLabel, getCreators, isCreatorChannel, Preset, presetTitle, withDefaults } from "./presets";
 import { cachedIds, forgetScanned, IdKind, PROFILE_SOURCE, scanProfiles } from "./profileScanner";
@@ -48,7 +49,7 @@ function ClearRememberedIds() {
             .then(() => setCount(rememberedCount()))
             .catch(err => {
                 logger.error("Couldn't clear the remembered IDs", err);
-                fail("Couldn't forget the remembered IDs. Check the console for details.");
+                showError("Couldn't forget the remembered IDs. Check the console for details.");
             })
     });
     return (
@@ -144,6 +145,11 @@ const settings = definePluginSettings({
         type: OptionType.COMPONENT,
         component: ClearRememberedIds
     },
+    logToChat: {
+        type: OptionType.BOOLEAN,
+        description: "Write everything the plugin does and decides into the voice channel's chat, with the reason. Only you can see it, and nobody gets pinged.",
+        default: true
+    },
     openChat: {
         type: OptionType.BOOLEAN,
         description: "When a server plugin creates or joins a channel for you, open its chat so you can see what it clicked, what the bot replied and the IDs found in profiles.",
@@ -209,7 +215,10 @@ export type ClickTarget = Pick<Message, "id" | "channel_id"> & {
 export interface TempVoiceApi {
     /** The ranges are tuned for the default 2000 ms delay and scale with the setting. */
     pause(min: number, max: number): Promise<void>;
+    /** Shows an error and logs it. */
     fail(text: string): void;
+    /** Writes what was done or decided into the channel's chat, only visible to the user. */
+    log(text: string): void;
     openChat(): void;
     scrollToBottom(): void;
     waitForPanel(): Promise<Message | null>;
@@ -333,7 +342,7 @@ const ownerLookups = new Set<string>();
 const scanQueue = new Map<string, Promise<void>>();
 
 const myVoiceChannel = () => SelectedChannelStore.getVoiceChannelId() ?? null;
-const fail = (text: string) => showToast({ text, variant: "critical" });
+const showError = (text: string) => showToast({ text, variant: "critical" });
 
 function openChat(channelId: string) {
     if (settings.store.openChat && SelectedChannelStore.getChannelId() !== channelId)
@@ -390,8 +399,15 @@ function makeApi(server: TempVoiceServer, channelId: string, alive: () => boolea
         return value;
     };
 
+    const log = (text: string) => logToChat(channelId, text);
+    const fail = (text: string) => {
+        showError(text);
+        log(`⚠️ ${text}`);
+    };
+
     const api: TempVoiceApi = {
         fail,
+        log,
 
         async pause(min, max) {
             await sleep((min + Math.random() * (max - min)) * settings.store.actionDelay / 2000);
@@ -419,6 +435,7 @@ function makeApi(server: TempVoiceServer, channelId: string, alive: () => boolea
                 return Promise.resolve(null);
             }
 
+            log(`-# Pressed ${button.label ? `"${button.label}"` : `\`${customId}\``} on the bot's message.`);
             return new Promise<T | null>(resolve => {
                 const listener = ({ message }: { message: RawMessage; }) => {
                     if (!parse || message.author?.id !== server.botId() || message.interaction_metadata?.interacted_message_id !== panel.id) return;
@@ -482,7 +499,10 @@ function makeApi(server: TempVoiceServer, channelId: string, alive: () => boolea
                 if (pendingModal === mine) pendingModal = null;
             }
 
-            if (await waitAlive(() => applied() || null, PATTERNS.events.channelUpdated, 15_000)) return true;
+            if (await waitAlive(() => applied() || null, PATTERNS.events.channelUpdated, 15_000)) {
+                log(`-# ${what}: the bot took the form.`);
+                return true;
+            }
             fail(`${what} didn't go through. The bot got the form but didn't apply it.`);
             serverLogger.warn(`${what} failed`, values);
             return false;
@@ -513,6 +533,7 @@ function makeApi(server: TempVoiceServer, channelId: string, alive: () => boolea
             const mine: PendingModal = { channelId, applicationId, nonce, values: {}, pickUserId: userId, resolve: resolveReply };
             pendingModal = mine;
             PATTERNS.events.botReplied.forEach(e => FluxDispatcher.subscribe(e, listener));
+            log(`-# ${what}: pressed ${found.label ? `"${found.label}"` : `\`${button}\``}, next is picking them in the bot's reply.`);
             try {
                 postInteraction({
                     type: PATTERNS.componentInteraction,
@@ -580,6 +601,7 @@ function makeApi(server: TempVoiceServer, channelId: string, alive: () => boolea
 
         async setStatus(status) {
             await RestAPI.put({ url: Constants.Endpoints.UPDATE_VOICE_CHANNEL_STATUS(channelId), body: { status } })
+                .then(() => log(`-# Set the channel status to "${status}".`))
                 .catch(err => {
                     fail("Setting the channel status didn't go through.");
                     serverLogger.warn("Setting status failed", err);
@@ -589,22 +611,24 @@ function makeApi(server: TempVoiceServer, channelId: string, alive: () => boolea
     return api;
 }
 
-/** Runs one flow, stopping quietly when it was cancelled and reporting anything else that went wrong. */
+/** Runs one flow, stopping quietly when it was cancelled and reporting anything else that went wrong. Resolves true when it was cancelled. */
 async function runFlow(server: TempVoiceServer, channelId: string, flow: (api: TempVoiceApi) => Promise<void>, alive = () => true) {
+    const api = makeApi(server, channelId, alive);
     try {
-        await flow(makeApi(server, channelId, alive));
+        await flow(api);
     } catch (err) {
-        if (err instanceof FlowCancelled) return;
+        if (err instanceof FlowCancelled) return true;
         logger.error(`${server.name} failed`, err);
-        fail("Something went wrong while handling the voice channel. Check the console for details.");
+        api.fail("Something went wrong while handling the voice channel. Check the console for details.");
     }
+    return false;
 }
 
 /** Joins the preset's create channel. The rest happens once the bot has moved you, in onCreated. */
 function createChannel(server: TempVoiceServer, preset: Preset) {
-    if (request) return fail("Already creating a channel.");
-    if (!ChannelStore.getChannel(preset.creatorId)) return fail(`The create channel for ${presetTitle(preset)} doesn't exist anymore.`);
-    if (myVoiceChannel() === preset.creatorId) return fail("You're already in that create channel. Leave it and try again.");
+    if (request) return showError("Already creating a channel.");
+    if (!ChannelStore.getChannel(preset.creatorId)) return showError(`The create channel for ${presetTitle(preset)} doesn't exist anymore.`);
+    if (myVoiceChannel() === preset.creatorId) return showError("You're already in that create channel. Leave it and try again.");
 
     request = { server, preset, timer: undefined };
     armRequestTimer();
@@ -617,7 +641,7 @@ function armRequestTimer() {
     const timer = setTimeout(() => {
         if (request?.timer !== timer) return;
         request = null;
-        fail("The bot didn't move you to a new channel.");
+        showError("The bot didn't move you to a new channel.");
     }, PATTERNS.createTimeoutMs);
     request.timer = timer;
 }
@@ -645,10 +669,11 @@ function onCreated(server: TempVoiceServer, creatorId: string, channelId: string
             ownChannels.add(channelId);
             DataStore.set(PATTERNS.ownChannelsKey, [...ownChannels].slice(-PATTERNS.maxOwnChannels))
                 .catch(err => logger.error("Couldn't save your own channels", err));
+            api.log(preset ? `🎙️ The bot made this channel for you. Applying your preset "${presetTitle(preset)}".` : "🎙️ The bot made this channel for you. There's no preset to apply.");
             if (preset) await server.applyPreset(api, channelId, preset);
             return;
         }
-        if (requested) fail("This isn't the channel the bot made for you, so the preset wasn't applied.");
+        if (requested) api.fail("This isn't the channel the bot made for you, so the preset wasn't applied.");
         await joinFlow(server, api, channelId, false);
     }).finally(() => {
         if (settingUp === channelId) settingUp = null;
@@ -705,8 +730,27 @@ function bannedFromMine(userId: string) {
 const isAllowed = (server: TempVoiceServer, userId: string) =>
     settings.store.whitelist.includes(userId) || !server.requiredRoles || checkRequirement(server.guildId(), server.requiredRoles(), userId).met;
 
-const shouldBan = (server: TempVoiceServer, userId: string) => settings.store.autoBans.includes(userId)
-    || (isAllowed(server, userId) === false && !UserStore.getUser(userId)?.bot);
+function joinFacts(server: TempVoiceServer, userId: string, channel?: Channel): JoinFacts {
+    const { autoBan, autoBans, whitelist } = settings.store;
+    return { server, channel, autoBan, listed: autoBans.includes(userId), whitelisted: whitelist.includes(userId) };
+}
+
+const shouldBan = (server: TempVoiceServer, userId: string) => banReason(joinFacts(server, userId), userId).ok === false;
+
+/** What was last logged about each person in your channel, so it's only logged again when it changes. */
+const decisions = new Map<string, string>();
+
+/** Logs why everyone in your channel may stay. Bans are logged when they start. */
+function logDecisions(server: TempVoiceServer, channelId: string) {
+    const me = UserStore.getCurrentUser().id;
+    for (const userId of Object.keys(VoiceStateStore.getVoiceStatesForChannel(channelId))) {
+        if (userId === me) continue;
+        const { ok, text } = banReason(joinFacts(server, userId), userId);
+        if (decisions.get(userId) === text) continue;
+        decisions.set(userId, text);
+        if (ok !== false) logToChat(channelId, ok ? `✅ <@${userId}> can stay. ${text}` : `❔ Can't tell yet whether <@${userId}> can stay. ${text}`);
+    }
+}
 
 /** People still banned from your channel only because they were missing roles. */
 function bannedForRoles({ server, channel }: { server: TempVoiceServer; channel: Channel; }) {
@@ -728,10 +772,17 @@ function nextBan() {
         ?? bannedForRoles(own).find(id => !roleUnbanTried.has(id) && isAllowed(server, id));
     if (unban) return { server, channelId: channel.id, userId: unban, unban: true };
     if (!settings.store.autoBan || !server.banUser) return null;
+    logDecisions(server, channel.id);
     const me = UserStore.getCurrentUser().id;
     const userId = Object.keys(VoiceStateStore.getVoiceStatesForChannel(channel.id)).find(id => id !== me && !banTried.has(id)
         && (banAttempts.get(id) ?? 0) < PATTERNS.maxBanAttempts && !server.isBanned?.(channel.id, id) && shouldBan(server, id));
     return userId ? { server, channelId: channel.id, userId, unban: false } : null;
+}
+
+/** Why a ban or unban was cancelled: you left, or `otherwise`. */
+function stopReason(channelId: string, otherwise: string) {
+    if (hold) return "You're leaving the channel.";
+    return myVoiceChannel() === channelId ? otherwise : "You left the channel.";
 }
 
 /** Bans everyone on the auto-ban list or without the required roles from your channel and unbans who no longer belongs there, one at a time, without opening its chat. */
@@ -744,11 +795,18 @@ export async function enforceBans() {
             if (unban) {
                 const offList = unbans.delete(userId);
                 if (!offList) roleUnbanTried.add(userId);
-                await runFlow(server, channelId, async api => {
+                const whitelisted = settings.store.whitelist.includes(userId);
+                const why = whitelisted ? "They're on your whitelist."
+                    : offList ? "You took them off your auto-ban list."
+                        : server.requiredRoles && checkRequirement(server.guildId(), server.requiredRoles(), userId).why;
+                logToChat(channelId, `🔓 Unbanning <@${userId}>. ${why}`);
+                const stopped = await runFlow(server, channelId, async api => {
                     if (!await server.unbanUser?.(api, channelId, userId)) return;
                     forgetRoleBan(channelId, userId);
+                    api.log(`🔓 <@${userId}> is unbanned.`);
                     showToast({ text: `Unbanned ${userName(userId)} from your channel${offList ? "" : ", they're allowed in now"}.`, variant: "success" });
                 }, () => !hold && !settings.store.autoBans.includes(userId) && (offList || !!isAllowed(server, userId)));
+                if (stopped) logToChat(channelId, `✋ Stopped unbanning <@${userId}>. ${stopReason(channelId, "They're not allowed in anymore.")}`);
                 await sleep(PATTERNS.banGapMs);
                 continue;
             }
@@ -762,14 +820,17 @@ export async function enforceBans() {
                 roleUnbanTried.delete(userId);
             }
             const delay = banNow.delete(userId) ? 0 : randomBanDelay();
-            await runFlow(server, channelId, async api => {
+            logToChat(channelId, `🔨 Banning <@${userId}>${delay ? ` in ${(delay / 1000).toFixed(1)} seconds` : ""}, attempt ${attempt} of ${PATTERNS.maxBanAttempts}. ${banReason(joinFacts(server, userId), userId).text}`);
+            const stopped = await runFlow(server, channelId, async api => {
                 // banUser pauses before its first click, which stops here if they're allowed in by then or you left.
                 await sleep(delay);
-                if (await server.banUser?.(api, channelId, userId))
+                if (await server.banUser?.(api, channelId, userId)) {
+                    api.log(`🔨 <@${userId}> is banned.`);
                     showToast({ text: `Banned ${userName(userId)} from your channel${forRoles ? ", they don't have the required roles" : ""}.`, variant: "success" });
-                else if (attempt >= PATTERNS.maxBanAttempts)
-                    fail(`Banning ${userName(userId)} failed ${attempt} times, so it won't be tried again until you rejoin a channel.`);
+                } else if (attempt >= PATTERNS.maxBanAttempts)
+                    api.fail(`Banning ${userName(userId)} failed ${attempt} times, so it won't be tried again until you rejoin a channel.`);
             }, () => !hold && settings.store.autoBan && shouldBan(server, userId));
+            if (stopped) logToChat(channelId, `✋ Stopped banning <@${userId}>. ${stopReason(channelId, banReason(joinFacts(server, userId), userId).text)}`);
             await sleep(PATTERNS.banGapMs);
         }
     } finally {
@@ -795,6 +856,7 @@ function setAutoBan(userId: string, banned: boolean) {
     if (banned) settings.store.whitelist = settings.store.whitelist.filter(id => id !== userId);
     banTried.delete(userId);
     banAttempts.delete(userId);
+    decisions.delete(userId);
     if (banned) {
         unbans.delete(userId);
         banNow.add(userId);
@@ -860,11 +922,13 @@ function holdLeave(action: VoiceChannelSelect) {
     const held: Hold = { channelId: current, action, cancelled: false };
     hold = held;
     showToast({ text: "Making sure you can get back into your channel before you leave. Leave again to skip this." });
+    logToChat(current, "🚪 You're leaving, so the channel is opened up first to let you back in.");
     Promise.race([
         runFlow(server, current, prepare, () => !held.cancelled).then(() => false),
         sleep(PATTERNS.leaveTimeoutMs).then(() => true)
     ]).then(timedOut => {
-        if (timedOut && !held.cancelled) fail("Getting your channel ready took too long, so you left without it.");
+        if (held.cancelled) logToChat(current, "✋ You left again, so opening up the channel was skipped.");
+        else if (timedOut) makeApi(server, current, () => true).fail("Getting your channel ready took too long, so you left without it.");
     }).finally(() => releaseHold(held));
     return true;
 }
@@ -929,7 +993,10 @@ function onOthersJoined(voiceStates: VoiceStateChange[]) {
     const me = UserStore.getCurrentUser().id;
     const joined = voiceStates.filter(s => s.userId !== me && s.channelId === mine && s.oldChannelId !== mine).map(s => s.userId);
     if (!joined.length) return;
-    joined.forEach(id => banTried.delete(id));
+    joined.forEach(id => {
+        banTried.delete(id);
+        decisions.delete(id);
+    });
     enforceBans();
     const server = managedServer(mine);
     if (server) scanFor(server, mine, joined, false);
@@ -1062,14 +1129,7 @@ function whitelistItem(user: User) {
 function testJoinItem(user: User, server: TempVoiceServer) {
     const getFacts = () => {
         const own = myOwnChannel();
-        const { autoBan, autoBans, whitelist } = settings.store;
-        return {
-            server: own?.server ?? server,
-            channel: own?.channel,
-            autoBan,
-            listed: autoBans.includes(user.id),
-            whitelisted: whitelist.includes(user.id)
-        };
+        return joinFacts(own?.server ?? server, user.id, own?.channel);
     };
     return <Menu.MenuItem key="test-join" id="vc-tempvoice-test-join" label="Test Join" action={() => openJoinTest(user, getFacts)} />;
 }
@@ -1150,6 +1210,7 @@ export default definePlugin({
         // Without this, being in voice when the plugin starts would look like a fresh join.
         lastVoiceChannel = myVoiceChannel();
         loadRememberedIds(() => settings.store.rememberIds);
+        loadChatLog(() => settings.store.logToChat);
         Promise.all([DataStore.get<string[]>(PATTERNS.ownChannelsKey), loadRoleBans()])
             .then(([ids]) => {
                 ids?.forEach(id => ownChannels.add(id));
@@ -1175,6 +1236,7 @@ export default definePlugin({
         banTried.clear();
         banAttempts.clear();
         roleUnbanTried.clear();
+        decisions.clear();
         clearRequest();
         pendingModal?.resolve("timeout");
         pendingModal = null;
@@ -1276,6 +1338,7 @@ export default definePlugin({
             banTried.clear();
             banAttempts.clear();
             roleUnbanTried.clear();
+            decisions.clear();
             watchRoleBans();
             if (previous) {
                 forgetScanned(previous);
@@ -1285,15 +1348,23 @@ export default definePlugin({
             if (!server || !current || current === settingUp) return;
             const previousChannel = previous ? ChannelStore.getChannel(previous) : undefined;
             if (previous && previousChannel?.guild_id === server.guildId() && isCreatorChannel(previousChannel))
-                return onCreated(server, previous, current);
+                return void onCreated(server, previous, current);
             enforceBans();
-            return runFlow(server, current, api => joinFlow(server, api, current, true));
+            runFlow(server, current, api => joinFlow(server, api, current, true));
         },
 
         // Role changes may have been missed while disconnected, so this asks for the roles again.
         CONNECTION_OPEN() {
             watchMembers("", []);
             watchRoleBans();
+        },
+
+        LOAD_MESSAGES_SUCCESS({ channelId, isBefore, isAfter, hasMoreAfter }: { channelId: string; isBefore?: boolean; isAfter?: boolean; hasMoreAfter?: boolean; }) {
+            if (!isBefore && !isAfter && !hasMoreAfter) restoreChatLog(channelId);
+        },
+
+        MESSAGE_DELETE({ channelId, id }: { channelId: string; id: string; }) {
+            forgetLogEntry(channelId, id);
         },
 
         // A new friend may be excluded from the required roles.

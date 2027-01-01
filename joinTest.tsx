@@ -10,7 +10,7 @@ import { Heading } from "@components/Heading";
 import { Paragraph } from "@components/Paragraph";
 import type { Channel, RenderModalProps, User } from "@vencord/discord-types";
 import { findByCodeLazy } from "@webpack";
-import { ChannelStore, FluxDispatcher, GuildMemberStore, GuildRoleStore, GuildStore, lodash, Modal, openModal, PermissionsBits, RelationshipStore, useStateFromStores, VoiceStateStore } from "@webpack/common";
+import { ChannelStore, FluxDispatcher, GuildMemberStore, GuildRoleStore, GuildStore, lodash, Modal, openModal, PermissionsBits, RelationshipStore, UserStore, useStateFromStores, VoiceStateStore } from "@webpack/common";
 
 import type { TempVoiceServer } from ".";
 import { PATTERNS } from "./patterns";
@@ -58,19 +58,19 @@ function channelReasons({ server, channel }: JoinFacts, userId: string): Reason[
 }
 
 /** Whether the plugin would ban them once they're in. */
-function banReason({ server, autoBan, listed, whitelisted }: JoinFacts, user: User): Reason {
+export function banReason({ server, autoBan, listed, whitelisted }: JoinFacts, userId: string): Reason {
     if (!autoBan) return { ok: true, text: "Auto-ban is turned off, so nobody gets banned." };
     if (listed) return { ok: false, text: "They're on your auto-ban list." };
     if (whitelisted) return { ok: true, text: "They're on your whitelist." };
-    if (user.bot) return { ok: true, text: "They're a bot, and bots don't need the roles you require." };
+    if (UserStore.getUser(userId)?.bot) return { ok: true, text: "They're a bot, and bots don't need the roles you require." };
     if (!server.requiredRoles) return { ok: true, text: "They're not on your auto-ban list." };
-    const { met, why } = checkRequirement(server.guildId(), server.requiredRoles(), user.id);
+    const { met, why } = checkRequirement(server.guildId(), server.requiredRoles(), userId);
     return { ok: met, text: why };
 }
 
 export function testJoin(facts: JoinFacts, user: User) {
     const channel = channelReasons(facts, user.id);
-    const ban = banReason(facts, user);
+    const ban = banReason(facts, user.id);
     const reasons = [...channel, ban];
     let verdict = `Yes, ${user.username} can join.`;
     if (channel.some(r => r.ok === false)) verdict = `No, ${user.username} can't join.`;

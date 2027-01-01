@@ -12,6 +12,7 @@ export interface Component {
     id?: string | number;
     customId?: string;
     custom_id?: string;
+    label?: string;
     content?: string;
     value?: string;
     disabled?: boolean;
